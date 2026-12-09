@@ -1,0 +1,9 @@
+**
+!go.mod
+!go.sum
+!sqlc.yaml
+!cmd/
+!cmd/**
+!internal/
+!internal/**
+internal/postgres/db/

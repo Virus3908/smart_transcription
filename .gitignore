@@ -2,3 +2,5 @@
 .env.*
 !.env.example
 /bin/
+.DS_Store
+/internal/postgres/db/

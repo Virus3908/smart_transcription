@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"strconv"
 	"time"
-	"unicode/utf16"
 
 	"smart_transcription/internal/app"
 )
@@ -134,8 +133,25 @@ func (c *client) download(ctx context.Context, id string) ([]byte, error) {
 	return data, nil
 }
 
-func (c *client) reply(ctx context.Context, chatID int64, text string) error {
-	if len(utf16.Encode([]rune(text))) <= 4096 {
+func fitsMessage(text string) bool {
+	if len(text) <= 4096 {
+		return true
+	}
+	units := 0
+	for _, r := range text {
+		units++
+		if r >= 0x10000 {
+			units++
+		}
+		if units > 4096 {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *client) reply(ctx context.Context, chatID int64, text string, asDocument bool) error {
+	if !asDocument && fitsMessage(text) {
 		return c.call(ctx, "sendMessage", map[string]any{"chat_id": chatID, "text": text}, nil)
 	}
 	var body bytes.Buffer

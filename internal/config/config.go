@@ -9,26 +9,37 @@ import (
 )
 
 type Config struct {
-	Token, DatabaseURL                         string
-	SpeechProvider, LLMProvider                string
-	OpenAIBaseURL, OpenAIModel, OpenAIKey      string
-	Workers                                    int
-	ProviderTimeout, DBTimeout, RequestTimeout time.Duration
+	Token, DatabaseURL                                string
+	SpeechProvider, LLMProvider                       string
+	OpenAIBaseURL, OpenAIModel, OpenAIKey             string
+	GigaCredentials, GigaScope, GigaModel, GigaCAFile string
+	DeepgramKey                                       string
+	Workers                                           int
+	ProviderTimeout, DBTimeout, RequestTimeout        time.Duration
 }
 
 var tokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
 
-func Load() (Config, error) {
+func Load(telegram bool) (Config, error) {
 	c := Config{
 		Token: os.Getenv("TELEGRAM_BOT_TOKEN"), DatabaseURL: os.Getenv("DATABASE_URL"),
 		SpeechProvider: value("SPEECH_PROVIDER", "mock"), LLMProvider: value("LLM_PROVIDER", "mock"),
 	}
-	if c.LLMProvider == "openai" {
+	switch c.LLMProvider {
+	case "openai":
 		c.OpenAIBaseURL = value("OPENAI_BASE_URL", "https://api.openai.com/v1")
 		c.OpenAIModel = os.Getenv("OPENAI_MODEL")
 		c.OpenAIKey = os.Getenv("OPENAI_API_KEY")
+	case "gigachat":
+		c.GigaCredentials = os.Getenv("GIGACHAT_CREDENTIALS")
+		c.GigaScope = value("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
+		c.GigaModel = value("GIGACHAT_MODEL", "GigaChat")
+		c.GigaCAFile = os.Getenv("GIGACHAT_CA_FILE")
 	}
-	if !tokenPattern.MatchString(c.Token) {
+	if c.SpeechProvider == "deepgram" {
+		c.DeepgramKey = os.Getenv("DEEPGRAM_API_KEY")
+	}
+	if telegram && !tokenPattern.MatchString(c.Token) {
 		return c, fmt.Errorf("укажите корректный TELEGRAM_BOT_TOKEN")
 	}
 	if c.DatabaseURL == "" {

@@ -1,4 +1,28 @@
 services:
+  bot:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=${COMPOSE_DATABASE_URL:-postgres://meetings:meetings@postgres:5432/meetings?sslmode=disable}
+      - TELEGRAM_BOT_TOKEN
+      - DEEPGRAM_API_KEY
+      - SPEECH_PROVIDER
+      - LLM_PROVIDER
+      - OPENAI_API_KEY
+      - OPENAI_MODEL
+      - OPENAI_BASE_URL
+      - GIGACHAT_CREDENTIALS
+      - GIGACHAT_SCOPE
+      - GIGACHAT_MODEL
+      - GIGACHAT_CA_FILE
+      - WORKERS
+      - PROVIDER_TIMEOUT
+      - DB_TIMEOUT
+      - REQUEST_TIMEOUT
+    stop_grace_period: 30s
+
   postgres:
     image: postgres:16
     environment:
@@ -10,7 +34,7 @@ services:
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U meetings -d meetings"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "meetings", "-d", "meetings"]
       interval: 3s
       timeout: 2s
       retries: 10

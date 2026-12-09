@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/trace"
+	"smart_transcription/internal/cli"
 	"strings"
 	"syscall"
 	"time"
@@ -21,8 +23,9 @@ import (
 	"smart_transcription/internal/commands"
 	"smart_transcription/internal/config"
 	"smart_transcription/internal/demo"
-	"smart_transcription/internal/openai"
+	"smart_transcription/internal/llm"
 	"smart_transcription/internal/postgres"
+	"smart_transcription/internal/speech"
 	"smart_transcription/internal/telegram"
 	"smart_transcription/internal/worker"
 )
@@ -40,17 +43,42 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, log); err != nil {
+	mode := "telegram"
+	if len(os.Args) > 1 {
+		mode = os.Args[1]
+	}
+	err := run(ctx, log, mode)
+	switch {
+	case mode == "cli" && err != nil:
+		fmt.Fprintln(os.Stderr, "Ошибка: "+err.Error())
+		os.Exit(1)
+	case mode == "cli":
+	case err != nil:
 		log.Error("bot stopped", "error", err.Error())
 		os.Exit(1)
+	default:
+		log.Info("bot stopped")
 	}
-	log.Info("bot stopped")
 }
 
-func run(ctx context.Context, log *slog.Logger) error {
-	cfg, err := config.Load()
+func run(ctx context.Context, log *slog.Logger, mode string) error {
+	if mode != "telegram" && mode != "worker" && mode != "cli" {
+		return errors.New("режимы запуска: telegram, worker, cli")
+	}
+	cfg, err := config.Load(mode == "telegram")
 	if err != nil {
 		return err
+	}
+	if path := os.Getenv("TRACE_FILE"); path != "" {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err = trace.Start(f); err != nil {
+			return err
+		}
+		defer trace.Stop()
 	}
 	speech, llm, err := providers(cfg)
 	if err != nil {
@@ -71,10 +99,24 @@ func run(ctx context.Context, log *slog.Logger) error {
 	service := app.New(store, llm, log, cfg.ProviderTimeout)
 	workers := worker.New(store, speech, llm, log, cfg.Workers, cfg.ProviderTimeout, cfg.DBTimeout)
 	controller := commands.New(service, workers.Wake)
-	bot := telegram.New(cfg.Token, controller, log, cfg.RequestTimeout)
+	if mode == "cli" {
+		initCtx, cancel := context.WithTimeout(ctx, max(30*time.Second, cfg.DBTimeout))
+		err := store.Migrate(initCtx)
+		cancel()
+		if err != nil {
+			return startupDBError("не удалось применить миграции PostgreSQL", err)
+		}
+		stopRead := context.AfterFunc(ctx, func() { os.Stdin.Close() })
+		defer stopRead()
+		return cli.Run(ctx, os.Args[2:], controller, cfg.RequestTimeout, os.Stdin, os.Stdout, log)
+	}
+	poll := func(ctx context.Context) error { <-ctx.Done(); return nil }
+	if mode == "telegram" {
+		poll = telegram.New(cfg.Token, controller, log, cfg.RequestTimeout).Run
+	}
 	return superviseInstance(ctx, dbpool, cfg.DBTimeout, log, func(ctx context.Context) error {
 		log.Info("bot started", "workers", cfg.Workers, "speech_provider", cfg.SpeechProvider, "llm_provider", cfg.LLMProvider)
-		return serveInstance(ctx, workers.Run, bot.Run)
+		return serveInstance(ctx, workers.Run, poll)
 	})
 }
 
@@ -153,7 +195,7 @@ func openInstance(ctx context.Context, pool *pgxpool.Pool, dbTimeout time.Durati
 			return nil, startupDBError("не удалось применить миграции PostgreSQL", err)
 		}
 	}
-	if err := postgres.Recover(ctx, lockConn); err != nil {
+	if err := postgres.Recover(ctx, lockConn, log); err != nil {
 		logDBError(log, err)
 		return nil, startupDBError("не удалось восстановить очередь PostgreSQL", err)
 	}
@@ -240,22 +282,34 @@ func pingInstance(ctx context.Context, conn *pgx.Conn, timeout time.Duration) er
 }
 
 func providers(cfg config.Config) (app.Speech, app.LLM, error) {
-	if cfg.SpeechProvider != "mock" {
-		return nil, nil, fmt.Errorf("SPEECH_PROVIDER поддерживает значение mock")
-	}
-	speech := demo.Speech{Delay: 2 * time.Second}
-	switch cfg.LLMProvider {
+	var recognizer app.Speech
+	var client app.LLM
+	var err error
+	switch cfg.SpeechProvider {
 	case "mock":
-		return speech, demo.LLM{}, nil
-	case "openai":
-		llm, err := openai.New(cfg.OpenAIBaseURL, cfg.OpenAIModel, cfg.OpenAIKey)
+		recognizer = demo.Speech{Delay: 2 * time.Second}
+	case "deepgram":
+		recognizer, err = speech.NewDeepgram(cfg.DeepgramKey)
 		if err != nil {
 			return nil, nil, err
 		}
-		return speech, llm, nil
 	default:
-		return nil, nil, errors.New("LLM_PROVIDER поддерживает mock и openai")
+		return nil, nil, fmt.Errorf("SPEECH_PROVIDER поддерживает mock и deepgram")
 	}
+	switch cfg.LLMProvider {
+	case "mock":
+		client = demo.LLM{}
+	case "openai":
+		client, err = llm.NewOpenAI(cfg.OpenAIBaseURL, cfg.OpenAIModel, cfg.OpenAIKey)
+	case "gigachat":
+		client, err = llm.NewGigaChat(cfg.GigaCredentials, cfg.GigaScope, cfg.GigaModel, cfg.GigaCAFile)
+	default:
+		return nil, nil, errors.New("LLM_PROVIDER поддерживает mock, openai и gigachat")
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return recognizer, client, nil
 }
 
 func logDBError(log *slog.Logger, err error) {

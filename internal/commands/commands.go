@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +16,10 @@ import (
 const Help = "Пришлите голосовое сообщение, аудиофайл (до 20 МБ) или текстовый файл .txt (UTF-8, до 1 МиБ).\n\n" +
 	"/list — встречи\n/status ID — статус и ошибка\n/get ID — выжимка и полная транскрипция\n" +
 	"/find фраза — поиск по встречам\n/chat вопрос — вопрос по последней готовой встрече\n" +
-	"/chat #ID вопрос — вопрос по выбранной встрече\n/retry ID — повторить неуспешную обработку"
+	"/chat #ID вопрос — вопрос по выбранной встрече\n/retry ID — повторить неуспешную обработку\n" +
+	"/export ID — скачать транскрипцию\n/delete ID — удалить свою встречу\n" +
+	"/share ID получатель · /unshare ID получатель — выдать или отозвать доступ на чтение\n" +
+	"/whoami — ваш ID для обмена\n/history ID — мои вопросы и ответы\n/health — связь с БД\n/metrics — мои задачи"
 
 type Controller struct {
 	service *app.Service
@@ -55,16 +59,68 @@ func parseID(input string) (int64, error) {
 	return id, nil
 }
 
-func (c *Controller) Text(ctx context.Context, user int64, text string) (string, error) {
+func Parse(text string) (string, string) {
 	command, arg := split(text)
 	command = strings.TrimPrefix(strings.ToLower(command), "/")
 	command, _, _ = strings.Cut(command, "@")
 
+	return command, arg
+}
+
+func (c *Controller) Text(ctx context.Context, user int64, text string) (string, error) {
+	command, arg := Parse(text)
+	if err := c.service.Register(ctx, user); err != nil {
+		return "", err
+	}
 	switch command {
-	case "start":
-		if err := c.service.Register(ctx, user); err != nil {
+	case "whoami":
+		if user < 0 {
+			return fmt.Sprintf("cli:%d", -user), nil
+		}
+		return fmt.Sprintf("tg:%d", user), nil
+	case "metrics":
+		m, err := c.service.Metrics(ctx, user)
+		if err != nil {
 			return "", err
 		}
+		var b strings.Builder
+		for _, status := range []app.Status{app.Created, app.Processing, app.Transcribed, app.Summarized, app.Completed, app.Failed} {
+			fmt.Fprintf(&b, "%s — %d\n", status, m.ByStatus[status])
+		}
+		fmt.Fprintf(&b, "Неудачных попыток — %d\nСреднее время обработки завершённой встречи — %.3f с", m.Failures, m.MeanSeconds)
+		return b.String(), nil
+	case "health":
+		if err := c.service.Health(ctx); err != nil {
+			return "", err
+		}
+		return "PostgreSQL доступна.", nil
+	case "share", "unshare":
+		meeting, target := split(arg)
+		id, err := parseID(meeting)
+		if err != nil {
+			return "", err
+		}
+		prefix, number, ok := strings.Cut(target, ":")
+		if !ok || (prefix != "cli" && prefix != "tg") {
+			return "", app.ErrInput
+		}
+		reader, err := parseID(number)
+		if err != nil {
+			return "", err
+		}
+		if prefix == "cli" {
+			reader = -reader
+		}
+		if err = c.service.SetReader(ctx, user, id, reader, command == "share"); err != nil {
+			return "", err
+		}
+		if command == "share" {
+			return "Доступ на чтение предоставлен.", nil
+		}
+		return "Доступ отозван.", nil
+	case "history":
+		return c.history(ctx, user, arg)
+	case "start":
 		return "Помощник по конспектированию встреч\n\n" + Help, nil
 	case "help", "load":
 		return Help, nil
@@ -82,7 +138,7 @@ func (c *Controller) Text(ctx context.Context, user int64, text string) (string,
 	case "find":
 		meetings, err := c.service.Find(ctx, user, arg)
 		return formatList(meetings, true), err
-	case "status", "get", "retry":
+	case "status", "get", "retry", "delete", "export":
 		id, err := parseID(arg)
 		if err != nil {
 			return "", err
@@ -110,6 +166,12 @@ func (c *Controller) Text(ctx context.Context, user int64, text string) (string,
 }
 
 func (c *Controller) byID(ctx context.Context, user, id int64, command string) (string, error) {
+	if command == "delete" {
+		if err := c.service.Delete(ctx, user, id); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Встреча №%d удалена.", id), nil
+	}
 	if command == "retry" {
 		if err := c.service.Retry(ctx, user, id); err != nil {
 			return "", err
@@ -136,11 +198,44 @@ func (c *Controller) byID(ctx context.Context, user, id int64, command string) (
 	if m.Transcript == "" {
 		return "", app.ErrNotReady
 	}
+	if command == "export" {
+		return m.Transcript, nil
+	}
 	response := fmt.Sprintf("Встреча №%d — %s\n\n", m.ID, m.Name)
 	if m.Summary != "" {
 		response += "Выжимка\n" + m.Summary + "\n\n"
 	}
 	return response + "Транскрипция\n" + m.Transcript, nil
+}
+
+func (c *Controller) history(ctx context.Context, user int64, arg string) (string, error) {
+	meeting, cursor := split(arg)
+	id, err := parseID(meeting)
+	if err != nil {
+		return "", err
+	}
+	var before int64
+	if cursor != "" {
+		before, err = parseID(cursor)
+		if err != nil {
+			return "", err
+		}
+	}
+	items, err := c.service.History(ctx, user, id, before)
+	if err != nil {
+		return "", err
+	}
+	if len(items) == 0 {
+		return "Вы ещё не задавали вопросов по этой встрече.", nil
+	}
+	var b strings.Builder
+	for _, item := range items[:min(len(items), app.HistoryPageSize)] {
+		fmt.Fprintf(&b, "Вопрос: %s\nОтвет: %s\n\n", item.Question, item.Answer)
+	}
+	if len(items) > app.HistoryPageSize {
+		fmt.Fprintf(&b, "Следующая страница /history %d %d", id, items[app.HistoryPageSize-1].ID)
+	}
+	return strings.TrimSpace(b.String()), nil
 }
 
 func formatList(meetings []app.Meeting, search bool) string {
@@ -168,7 +263,7 @@ func formatList(meetings []app.Meeting, search bool) string {
 	}
 	if len(meetings) > count {
 		if search {
-			out.WriteString("Показаны 20 последних совпадений. Уточните запрос для более точного поиска.")
+			out.WriteString("Показаны 20 наиболее подходящих совпадений. Уточните запрос для более точного поиска.")
 		} else {
 			fmt.Fprintf(&out, "Следующая страница /list %d", meetings[count-1].ID)
 		}
@@ -176,14 +271,36 @@ func formatList(meetings []app.Meeting, search bool) string {
 	return strings.TrimSpace(out.String())
 }
 
+// ErrorMessage returns text that is safe to show to the user. Only ErrInput keeps
+// its wrapped details, because those are always written by this application.
 func ErrorMessage(err error) string {
-	for _, known := range []error{app.ErrNotFound, app.ErrNotReady, app.ErrNoContext, app.ErrNotFailed, app.ErrInvalidFile, app.ErrInput, app.ErrUnavailable, app.ErrTimeout, app.ErrProviderLimit, app.ErrProviderAccess} {
+	if errors.Is(err, app.ErrInput) {
+		return err.Error()
+	}
+	for _, known := range []error{app.ErrUnknownReader, app.ErrNotFound, app.ErrNotReady, app.ErrNoContext, app.ErrNotFailed, app.ErrInvalidFile, app.ErrFileFormat, app.ErrUnavailable, app.ErrTimeout, app.ErrCanceled, app.ErrProviderLimit, app.ErrProviderAccess} {
 		if errors.Is(err, known) {
 			return known.Error()
 		}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
 		return app.ErrTimeout.Error()
+	case errors.Is(err, context.Canceled):
+		return app.ErrCanceled.Error()
 	}
 	return app.ErrUnavailable.Error()
+}
+
+// LogHidden logs an error whose cause ErrorMessage hides from the user. The error
+// text is omitted because it can contain user data.
+func LogHidden(log *slog.Logger, err error) {
+	if ErrorMessage(err) != app.ErrUnavailable.Error() {
+		return
+	}
+	attrs := []any{"error_type", "operation_failed"}
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) {
+		attrs = append(attrs, "sqlstate", state.SQLState())
+	}
+	log.Warn("command failed", attrs...)
 }

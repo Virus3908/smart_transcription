@@ -113,7 +113,7 @@ func TestMeetingLifecycle(t *testing.T) {
 	status(t, service, owner, id, app.Transcribed)
 	conn, err := db.Acquire(ctx)
 	must(t, err)
-	err = postgres.Recover(ctx, conn.Conn())
+	err = postgres.Recover(ctx, conn.Conn(), log)
 	conn.Release()
 	must(t, err)
 	if m := status(t, service, owner, id, app.Created); m.Transcript != "" {

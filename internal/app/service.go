@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/trace"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -20,21 +21,25 @@ const (
 	Completed   Status = "completed"
 	Failed      Status = "failed"
 
-	MaxFileSize = 20_000_000
-	PageSize    = 20
+	MaxFileSize     = 20_000_000
+	PageSize        = 20
+	HistoryPageSize = 5
 )
 
 var (
+	ErrUnknownReader  = errors.New("получатель должен сначала зарегистрироваться")
 	ErrNotFound       = errors.New("встреча не найдена")
 	ErrNotReady       = errors.New("материалы ещё не готовы")
 	ErrNoContext      = errors.New("нет завершённых встреч")
 	ErrNotFailed      = errors.New("повторить можно только задачу со статусом failed")
 	ErrInvalidFile    = errors.New("файл пустой или превышает 20 МБ")
+	ErrFileFormat     = errors.New("формат файла не поддерживается: нужен аудиофайл или .txt")
 	ErrInput          = errors.New("проверьте аргументы команды")
 	ErrUnavailable    = errors.New("сервис временно недоступен")
-	ErrProviderLimit  = errors.New("достигнут лимит запросов или квота LLM-сервиса")
-	ErrProviderAccess = errors.New("LLM-сервис отклонил доступ")
+	ErrProviderLimit  = errors.New("достигнут лимит запросов или квота внешнего сервиса")
+	ErrProviderAccess = errors.New("внешний сервис отклонил доступ")
 	ErrTimeout        = errors.New("операция не завершилась вовремя")
+	ErrCanceled       = errors.New("операция отменена")
 )
 
 type File struct {
@@ -57,7 +62,23 @@ type Job struct {
 	File       File
 }
 
+type Exchange struct {
+	ID               int64
+	Question, Answer string
+}
+type Metrics struct {
+	ByStatus    map[Status]int64
+	Failures    int64
+	MeanSeconds float64
+}
+
 type Repository interface {
+	Delete(context.Context, int64, int64) error
+	SetReader(context.Context, int64, int64, int64, bool) error
+	SaveAnswer(context.Context, int64, int64, string, string) error
+	History(context.Context, int64, int64, int64) ([]Exchange, error)
+	Metrics(context.Context, int64) (Metrics, error)
+	Ping(context.Context) error
 	Register(context.Context, int64) (bool, error)
 	Create(context.Context, int64, int64, File) (id int64, created bool, err error)
 	List(context.Context, int64, int64) ([]Meeting, error)
@@ -168,7 +189,9 @@ func (s *Service) Chat(ctx context.Context, user, id int64, question string) (in
 	callCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	s.log.Info("llm answer requested", "meeting_id", meeting.ID)
+	region := trace.StartRegion(callCtx, "llm.answer")
 	answer, err := s.llm.Answer(callCtx, meeting.Transcript, question)
+	region.End()
 	if err != nil || callCtx.Err() != nil || !ValidText(answer) {
 		s.log.Warn("llm answer failed", "meeting_id", meeting.ID)
 		if errors.Is(err, ErrProviderLimit) || errors.Is(err, ErrProviderAccess) {
@@ -182,8 +205,32 @@ func (s *Service) Chat(ctx context.Context, user, id int64, question string) (in
 		}
 		return 0, "", fmt.Errorf("llm: %w", ErrUnavailable)
 	}
+	if err := s.repo.SaveAnswer(ctx, user, meeting.ID, question, answer); err != nil {
+		return 0, "", err
+	}
 	return meeting.ID, answer, nil
 }
+
+func (s *Service) Delete(ctx context.Context, user, id int64) error {
+	return s.repo.Delete(ctx, user, id)
+}
+
+func (s *Service) SetReader(ctx context.Context, user, id, reader int64, grant bool) error {
+	if user == reader || reader == 0 {
+		return ErrInput
+	}
+	return s.repo.SetReader(ctx, user, id, reader, grant)
+}
+
+func (s *Service) History(ctx context.Context, user, id, before int64) ([]Exchange, error) {
+	return s.repo.History(ctx, user, id, before)
+}
+
+func (s *Service) Metrics(ctx context.Context, user int64) (Metrics, error) {
+	return s.repo.Metrics(ctx, user)
+}
+
+func (s *Service) Health(ctx context.Context) error { return s.repo.Ping(ctx) }
 
 func ValidText(value string) bool {
 	return strings.TrimSpace(value) != "" && utf8.ValidString(value) && !strings.ContainsRune(value, 0)

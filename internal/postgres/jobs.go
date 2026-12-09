@@ -8,18 +8,14 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"smart_transcription/internal/app"
+	"smart_transcription/internal/postgres/db"
 )
 
 func (s *Store) Claim(ctx context.Context) (job app.Job, err error) {
-	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `
-			SELECT m.id, m.name, m.media_type, m.source
-			FROM jobs j JOIN meetings m ON m.id = j.meeting_id WHERE j.status = 'created'
-			ORDER BY j.meeting_id LIMIT 1 FOR UPDATE OF j SKIP LOCKED`).Scan(
-			&job.ID, &job.File.Name, &job.File.MediaType, &job.File.Data)
+	err = s.tx(ctx, func(q *db.Queries) error {
+		row, err := q.NextCreatedJob(ctx)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -30,43 +26,41 @@ func (s *Store) Claim(ctx context.Context) (job app.Job, err error) {
 		if _, err := rand.Read(token[:]); err != nil {
 			return err
 		}
-		job.ClaimToken = hex.EncodeToString(token[:])
-		_, err = tx.Exec(ctx, "UPDATE jobs SET status = 'processing', updated_at = now(), claim_token = $2 WHERE meeting_id = $1", job.ID, job.ClaimToken)
-		return err
+		job = app.Job{
+			ID: row.ID, ClaimToken: hex.EncodeToString(token[:]),
+			File: app.File{Name: row.Name, MediaType: row.MediaType, Data: row.Source},
+		}
+		return q.MarkJobClaimed(ctx, db.MarkJobClaimedParams{MeetingID: row.ID, ClaimToken: job.ClaimToken})
 	})
 	return job, err
 }
 
-func transition(ctx context.Context, db interface {
-	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
-}, id int64, token string, from, to app.Status) error {
-	tag, err := db.Exec(ctx, `
-		UPDATE jobs SET status = $3, updated_at = now(), error = NULL,
-        claim_token = CASE WHEN $3 IN ('created', 'completed') THEN NULL ELSE claim_token END
-        WHERE meeting_id = $1 AND status = $2 AND coalesce(claim_token, '') = $4`, id, from, to, token)
-	if err == nil && tag.RowsAffected() != 1 {
+func transition(ctx context.Context, q *db.Queries, id int64, token string, from, to app.Status) error {
+	rows, err := q.TransitionJob(ctx, db.TransitionJobParams{
+		MeetingID: id, ClaimToken: token, FromStatus: string(from), ToStatus: string(to),
+	})
+	if err == nil && rows != 1 {
 		return fmt.Errorf("invalid job transition %s to %s for %d", from, to, id)
 	}
 	return err
 }
 
 func (s *Store) SaveTranscript(ctx context.Context, id int64, token, transcript string) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := transition(ctx, tx, id, token, app.Processing, app.Transcribed); err != nil {
+	return s.tx(ctx, func(q *db.Queries) error {
+		if err := transition(ctx, q, id, token, app.Processing, app.Transcribed); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, "INSERT INTO materials (meeting_id, transcript) VALUES ($1, $2)", id, transcript)
-		return err
+		return q.InsertTranscript(ctx, db.InsertTranscriptParams{MeetingID: id, Transcript: transcript})
 	})
 }
 
 func (s *Store) SaveSummary(ctx context.Context, id int64, token, summary string) error {
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		if err := transition(ctx, tx, id, token, app.Transcribed, app.Summarized); err != nil {
+	return s.tx(ctx, func(q *db.Queries) error {
+		if err := transition(ctx, q, id, token, app.Transcribed, app.Summarized); err != nil {
 			return err
 		}
-		tag, err := tx.Exec(ctx, "UPDATE materials SET summary = $2 WHERE meeting_id = $1", id, summary)
-		if err == nil && tag.RowsAffected() != 1 {
+		rows, err := q.UpdateSummary(ctx, db.UpdateSummaryParams{MeetingID: id, Summary: summary})
+		if err == nil && rows != 1 {
 			return errors.New("missing transcript")
 		}
 		return err
@@ -74,26 +68,15 @@ func (s *Store) SaveSummary(ctx context.Context, id int64, token, summary string
 }
 
 func (s *Store) Complete(ctx context.Context, id int64, token string) error {
-	return transition(ctx, s.pool, id, token, app.Summarized, app.Completed)
+	return transition(ctx, s.q, id, token, app.Summarized, app.Completed)
 }
 
 func (s *Store) Fail(ctx context.Context, id int64, token, description string) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE jobs SET status = 'failed', updated_at = now(), error = $2, claim_token = NULL
-        WHERE meeting_id = $1 AND claim_token = $3 AND status IN ('processing', 'transcribed', 'summarized')`, id, description, token)
-	return err == nil && tag.RowsAffected() == 1, err
+	rows, err := s.q.FailJob(ctx, db.FailJobParams{MeetingID: id, ClaimToken: token, Error: description})
+	return err == nil && rows == 1, err
 }
 
 func (s *Store) Requeue(ctx context.Context, id int64, token string) (bool, error) {
-	var changed bool
-	err := s.pool.QueryRow(ctx, `
-		WITH reset AS (
-			UPDATE jobs SET status = 'created', updated_at = now(), claim_token = NULL
-			WHERE meeting_id = $1 AND claim_token = $2
-            AND status IN ('processing', 'transcribed', 'summarized') RETURNING meeting_id
-		), deleted AS (
-			DELETE FROM materials USING reset WHERE materials.meeting_id = reset.meeting_id
-		)
-		SELECT EXISTS (SELECT 1 FROM reset)`, id, token).Scan(&changed)
+	changed, err := s.q.RequeueJob(ctx, db.RequeueJobParams{MeetingID: id, ClaimToken: token})
 	return err == nil && changed, err
 }

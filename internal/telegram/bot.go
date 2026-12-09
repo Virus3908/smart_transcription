@@ -66,13 +66,13 @@ func (b *Bot) handle(ctx context.Context, m *message) {
 	}
 	if err != nil {
 		response = commands.ErrorMessage(err)
-		if response == app.ErrUnavailable.Error() {
-			b.log.Warn("command failed", "error_type", "operation_failed")
-		}
+		commands.LogHidden(b.log, err)
 	}
+	command, _ := commands.Parse(m.Text)
+	asDocument := err == nil && command == "export"
 	for ctx.Err() == nil {
 		replyCtx, cancel := context.WithTimeout(ctx, b.requestTimeout)
-		err := b.api.reply(replyCtx, m.Chat.ID, response)
+		err := b.api.reply(replyCtx, m.Chat.ID, response, asDocument)
 		cancel()
 		if err == nil || ctx.Err() != nil {
 			return

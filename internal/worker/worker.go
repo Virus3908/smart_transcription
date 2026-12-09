@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime/trace"
+	"strconv"
 	"sync"
 	"time"
 
@@ -85,10 +87,15 @@ func (p *Pool) runWorker(ctx context.Context) {
 }
 
 func (p *Pool) process(ctx context.Context, job app.Job) {
+	ctx, task := trace.NewTask(ctx, "meeting.process")
+	defer task.End()
+	trace.Log(ctx, "meeting_id", strconv.FormatInt(job.ID, 10))
 	p.status(job.ID, app.Processing)
 	p.log.Info("speech requested", "meeting_id", job.ID)
 	callCtx, cancel := context.WithTimeout(ctx, p.callTimeout)
+	region := trace.StartRegion(callCtx, "speech.transcribe")
 	transcript, err := p.speech.Transcribe(callCtx, job.File)
+	region.End()
 	err = callError(callCtx, err, transcript)
 	cancel()
 	if err != nil {
@@ -102,7 +109,9 @@ func (p *Pool) process(ctx context.Context, job app.Job) {
 	}
 	p.log.Info("llm summary requested", "meeting_id", job.ID)
 	callCtx, cancel = context.WithTimeout(ctx, p.callTimeout)
+	region = trace.StartRegion(callCtx, "llm.summarize")
 	summary, err := p.llm.Summarize(callCtx, transcript)
+	region.End()
 	err = callError(callCtx, err, summary)
 	cancel()
 	if err != nil {
