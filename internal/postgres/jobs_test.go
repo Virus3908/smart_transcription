@@ -15,7 +15,7 @@ func TestJobFinalizationReportsChanges(t *testing.T) {
 	const owner = 100
 	_, err := store.Register(ctx, owner)
 	must(t, err)
-	id, err := store.Create(ctx, owner, 1, app.File{
+	id, _, err := store.Create(ctx, owner, 1, app.File{
 		Name: "meeting.txt", MediaType: "text/plain", Data: []byte("fixture"),
 	})
 	must(t, err)

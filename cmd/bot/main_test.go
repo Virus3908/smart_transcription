@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -44,6 +47,14 @@ func TestInstanceRecoversAfterLockConnectionDies(t *testing.T) {
 	must(t, err)
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
 	cfg.ConnConfig.RuntimeParams["application_name"] = name
+	dial := cfg.ConnConfig.DialFunc
+	var available atomic.Bool
+	cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if !available.Load() {
+			return nil, &net.OpError{Op: "dial", Net: network, Err: syscall.ECONNREFUSED}
+		}
+		return dial(ctx, network, addr)
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	must(t, err)
 	defer pool.Close()
@@ -70,10 +81,12 @@ func TestInstanceRecoversAfterLockConnectionDies(t *testing.T) {
 	}()
 	defer func() { stop(); <-stopped }()
 
-	await(t, ctx, pollStarted, "starting polling")
+	await(t, ctx, retry, "retry after PostgreSQL was unavailable at startup")
+	available.Store(true)
+	await(t, ctx, pollStarted, "starting polling on the migrated database")
 	_, err = store.Register(ctx, 100)
 	must(t, err)
-	id, err := store.Create(ctx, 100, 1, app.File{Name: "test.txt", MediaType: "text/plain", Data: []byte("fixture")})
+	id, _, err := store.Create(ctx, 100, 1, app.File{Name: "test.txt", MediaType: "text/plain", Data: []byte("fixture")})
 	must(t, err)
 	workers.Wake()
 	await(t, ctx, speech.started, "worker claiming the job")

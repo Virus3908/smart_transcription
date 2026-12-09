@@ -4,13 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"smart_transcription/internal/app"
@@ -30,6 +34,7 @@ const (
 )
 
 var errInstanceLockLost = errors.New("потеряно соединение с блокировкой экземпляра PostgreSQL")
+var errPostgresUnavailable = errors.New("PostgreSQL временно недоступна")
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -75,6 +80,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 
 func superviseInstance(ctx context.Context, pool *pgxpool.Pool, dbTimeout time.Duration, log *slog.Logger, serve func(context.Context) error) error {
 	var reconnectDelay time.Duration
+	first := true
 	for ctx.Err() == nil {
 		if reconnectDelay > 0 {
 			timer := time.NewTimer(reconnectDelay)
@@ -86,18 +92,19 @@ func superviseInstance(ctx context.Context, pool *pgxpool.Pool, dbTimeout time.D
 			}
 		}
 
-		lockConn, err := openInstance(ctx, pool, dbTimeout, log, reconnectDelay == 0)
+		lockConn, err := openInstance(ctx, pool, dbTimeout, log, first)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if reconnectDelay == 0 {
+			if first && !errors.Is(err, errPostgresUnavailable) {
 				return err
 			}
-			reconnectDelay = min(reconnectDelay*2, maxReconnectDelay)
+			reconnectDelay = min(max(minReconnectDelay, reconnectDelay*2), maxReconnectDelay)
 			log.Warn("postgres instance recovery failed", "error", err.Error(), "retry_in", reconnectDelay.String())
 			continue
 		}
+		first = false
 		if ctx.Err() == nil {
 			err = runLockSession(ctx, lockConn, dbTimeout, serve)
 		}
@@ -123,7 +130,7 @@ func openInstance(ctx context.Context, pool *pgxpool.Pool, dbTimeout time.Durati
 	defer cancel()
 	lock, err := pool.Acquire(ctx)
 	if err != nil {
-		return nil, errors.New("не удалось подключиться к PostgreSQL")
+		return nil, startupDBError("не удалось подключиться к PostgreSQL", err)
 	}
 	lockConn := lock.Hijack()
 	ready := false
@@ -134,7 +141,7 @@ func openInstance(ctx context.Context, pool *pgxpool.Pool, dbTimeout time.Durati
 	}()
 	var acquired bool
 	if err := lockConn.QueryRow(ctx, "SELECT pg_try_advisory_lock(179321, 2)").Scan(&acquired); err != nil {
-		return nil, errors.New("не удалось получить блокировку экземпляра в PostgreSQL")
+		return nil, startupDBError("не удалось получить блокировку экземпляра в PostgreSQL", err)
 	}
 	if !acquired {
 		return nil, errors.New("бот уже запущен с этой базой")
@@ -143,15 +150,32 @@ func openInstance(ctx context.Context, pool *pgxpool.Pool, dbTimeout time.Durati
 	if first {
 		if err := postgres.New(pool).Migrate(ctx); err != nil {
 			logDBError(log, err)
-			return nil, errors.New("не удалось применить миграции PostgreSQL")
+			return nil, startupDBError("не удалось применить миграции PostgreSQL", err)
 		}
 	}
 	if err := postgres.Recover(ctx, lockConn); err != nil {
 		logDBError(log, err)
-		return nil, errors.New("не удалось восстановить очередь PostgreSQL")
+		return nil, startupDBError("не удалось восстановить очередь PostgreSQL", err)
 	}
 	ready = true
 	return lockConn, nil
+}
+
+// Keep connection details out of logs while distinguishing outages from setup errors.
+func startupDBError(operation string, err error) error {
+	var serverErr *pgconn.PgError
+	var netErr net.Error
+	if errors.As(err, &serverErr) {
+		code := serverErr.Code
+		if strings.HasPrefix(code, "08") || code == "53300" || code == "57P01" || code == "57P02" || code == "57P03" {
+			return fmt.Errorf("%s (SQLSTATE %s): %w", operation, code, errPostgresUnavailable)
+		}
+		return fmt.Errorf("%s (SQLSTATE %s)", operation, code)
+	}
+	if errors.As(err, &netErr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || pgconn.Timeout(err) {
+		return fmt.Errorf("%s: %w", operation, errPostgresUnavailable)
+	}
+	return errors.New(operation)
 }
 
 func closeInstanceLock(conn *pgx.Conn, timeout time.Duration) {

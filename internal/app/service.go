@@ -59,7 +59,7 @@ type Job struct {
 
 type Repository interface {
 	Register(context.Context, int64) (bool, error)
-	Create(context.Context, int64, int64, File) (int64, error)
+	Create(context.Context, int64, int64, File) (id int64, created bool, err error)
 	List(context.Context, int64, int64) ([]Meeting, error)
 	Get(context.Context, int64, int64) (Meeting, error)
 	Status(context.Context, int64, int64) (Meeting, error)
@@ -109,11 +109,16 @@ func (s *Service) Upload(ctx context.Context, user, message int64, file File) (i
 	if len(file.Data) == 0 || len(file.Data) > MaxFileSize {
 		return 0, ErrInvalidFile
 	}
-	id, err := s.repo.Create(ctx, user, message, file)
-	if err == nil {
-		s.log.Info("upload accepted", "meeting_id", id, "bytes", len(file.Data))
+	id, created, err := s.repo.Create(ctx, user, message, file)
+	if err != nil {
+		return 0, err
 	}
-	return id, err
+	if created {
+		s.log.Info("job created", "meeting_id", id, "status", Created, "bytes", len(file.Data))
+	} else {
+		s.log.Info("duplicate upload", "meeting_id", id)
+	}
+	return id, nil
 }
 
 func (s *Service) List(ctx context.Context, user, before int64) ([]Meeting, error) {
@@ -136,7 +141,11 @@ func (s *Service) Find(ctx context.Context, user int64, query string) ([]Meeting
 }
 
 func (s *Service) Retry(ctx context.Context, user, id int64) error {
-	return s.repo.Retry(ctx, user, id)
+	if err := s.repo.Retry(ctx, user, id); err != nil {
+		return err
+	}
+	s.log.Info("job status updated", "meeting_id", id, "previous_status", Failed, "status", Created, "reason", "retry")
+	return nil
 }
 
 func (s *Service) Chat(ctx context.Context, user, id int64, question string) (int64, string, error) {

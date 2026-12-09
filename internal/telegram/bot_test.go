@@ -39,6 +39,63 @@ func telegramResponse(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
 }
 
+func TestRateLimitedReplyRetriesBeforeConfirmation(t *testing.T) {
+	for _, response := range []struct{ method, text string }{
+		{"sendMessage", "Встреча №42 принята"},
+		{"sendDocument", strings.Repeat("я", 4200)},
+	} {
+		t.Run(response.method, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			var commands, attempts int
+			var first time.Time
+			var delivered atomic.Bool
+			bot := New("1:fixture", textHandler(func(context.Context, int64, string) (string, error) {
+				commands++
+				return response.text, nil
+			}), slog.New(slog.NewTextHandler(io.Discard, nil)), 250*time.Millisecond)
+			bot.api.http.Transport = transportFunc(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/bot1:fixture/getUpdates":
+					var params struct{ Offset int }
+					if err := json.NewDecoder(req.Body).Decode(&params); err != nil {
+						return nil, err
+					}
+					if params.Offset == 0 {
+						return telegramResponse(200, `{"ok":true,"result":[{"update_id":10,"message":{"text":"question","from":{"id":1},"chat":{"id":1,"type":"private"}}}]}`), nil
+					}
+					if params.Offset != 11 || !delivered.Load() {
+						t.Error("update confirmed before delivery")
+					}
+					cancel()
+					return nil, context.Canceled
+				case "/bot1:fixture/" + response.method:
+					body, err := io.ReadAll(req.Body)
+					if err != nil || !strings.Contains(string(body), response.text) {
+						t.Error("incorrect reply contents")
+					}
+					attempts++
+					if attempts == 1 {
+						first = time.Now()
+						return telegramResponse(429, `{"ok":false,"error_code":429,"parameters":{"retry_after":2}}`), nil
+					}
+					if time.Since(first) < 2*time.Second {
+						t.Error("retried before retry_after elapsed")
+					}
+					delivered.Store(true)
+					return telegramResponse(200, `{"ok":true,"result":{}}`), nil
+				default:
+					return nil, errors.New("unexpected request")
+				}
+			})
+			if err := bot.Run(ctx); err != nil || ctx.Err() != context.Canceled || commands != 1 || attempts != 2 || !delivered.Load() {
+				t.Fatalf("run=%v context=%v commands=%d attempts=%d delivered=%t", err, ctx.Err(), commands, attempts, delivered.Load())
+			}
+		})
+	}
+}
+
 func TestPollingProcessesChatsInParallelAndConfirmsCompletedBatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

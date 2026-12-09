@@ -72,7 +72,7 @@ func (s *Store) Register(ctx context.Context, user int64) (bool, error) {
 	return tag.RowsAffected() > 0, err
 }
 
-func (s *Store) Create(ctx context.Context, user, message int64, file app.File) (id int64, err error) {
+func (s *Store) Create(ctx context.Context, user, message int64, file app.File) (id int64, created bool, err error) {
 	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		err := tx.QueryRow(ctx, `
 			INSERT INTO meetings (owner_id, message_id, name, media_type, source)
@@ -86,9 +86,13 @@ func (s *Store) Create(ctx context.Context, user, message int64, file app.File) 
 			return err
 		}
 		_, err = tx.Exec(ctx, "INSERT INTO jobs (meeting_id) VALUES ($1)", id)
+		created = err == nil
 		return err
 	})
-	return id, err
+	if err != nil {
+		return 0, false, err
+	}
+	return id, created, nil
 }
 
 const meetingFields = `

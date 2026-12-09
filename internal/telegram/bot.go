@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"path"
 	"strings"
 	"time"
@@ -69,10 +70,27 @@ func (b *Bot) handle(ctx context.Context, m *message) {
 			b.log.Warn("command failed", "error_type", "operation_failed")
 		}
 	}
-	replyCtx, cancel := context.WithTimeout(ctx, b.requestTimeout)
-	defer cancel()
-	if err := b.api.reply(replyCtx, m.Chat.ID, response); err != nil {
-		b.log.Warn("telegram reply failed", "error", err.Error())
+	for ctx.Err() == nil {
+		replyCtx, cancel := context.WithTimeout(ctx, b.requestTimeout)
+		err := b.api.reply(replyCtx, m.Chat.ID, response)
+		cancel()
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		var apiErr *apiError
+		if !errors.As(err, &apiErr) || apiErr.code != http.StatusTooManyRequests {
+			b.log.Warn("telegram reply failed", "error", err.Error())
+			return
+		}
+		delay := time.Duration(max(1, apiErr.retryAfter)) * time.Second
+		b.log.Warn("telegram reply rate limited", "retry_in", delay.String())
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
 }
 

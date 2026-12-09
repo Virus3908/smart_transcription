@@ -25,9 +25,9 @@ func (r *repo) Register(_ context.Context, user int64) (bool, error) {
 	return true, nil
 }
 
-func (r *repo) Create(_ context.Context, user, _ int64, _ app.File) (int64, error) {
+func (r *repo) Create(_ context.Context, user, _ int64, _ app.File) (int64, bool, error) {
 	r.createdFor = user
-	return 42, nil
+	return 42, true, nil
 }
 
 func (r *repo) Get(_ context.Context, user, id int64) (app.Meeting, error) {

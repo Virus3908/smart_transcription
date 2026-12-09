@@ -1,6 +1,7 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -60,7 +61,8 @@ func TestMeetingLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	service := app.New(store, demo.LLM{}, log, time.Second)
+	var events bytes.Buffer
+	service := app.New(store, demo.LLM{}, slog.New(slog.NewTextHandler(&events, nil)), time.Second)
 	workers := worker.New(store, demo.Speech{}, demo.LLM{}, log, 2, time.Second, time.Second)
 	controller := commands.New(service, workers.Wake)
 	const owner, other = 100, 200
@@ -89,6 +91,11 @@ func TestMeetingLifecycle(t *testing.T) {
 	must(t, err)
 	if dup != id {
 		t.Fatalf("replayed upload returned %d, want %d", dup, id)
+	}
+	if strings.Count(events.String(), `msg="job created"`) != 1 ||
+		!strings.Contains(events.String(), fmt.Sprintf(`msg="job created" meeting_id=%d status=created`, id)) ||
+		!strings.Contains(events.String(), fmt.Sprintf(`msg="duplicate upload" meeting_id=%d`, id)) {
+		t.Fatalf("unexpected events after rollback, creation and replay:\n%s", events.String())
 	}
 	status(t, service, owner, id, app.Created)
 	failed, err := service.Upload(ctx, owner, 2, app.File{Name: "fail.txt", MediaType: "text/plain", Data: []byte("DEMO_FAIL")})
@@ -172,6 +179,10 @@ func TestMeetingLifecycle(t *testing.T) {
 	retryCtx, stopRetry := context.WithTimeout(context.Background(), time.Second)
 	defer stopRetry()
 	must(t, service.Retry(retryCtx, owner, failed))
+	if strings.Count(events.String(), "reason=retry") != 1 ||
+		!strings.Contains(events.String(), fmt.Sprintf("meeting_id=%d previous_status=failed status=created reason=retry", failed)) {
+		t.Fatalf("unexpected retry events:\n%s", events.String())
+	}
 	if m := status(t, service, owner, failed, app.Created); m.Error != "" {
 		t.Fatal("retry retained failure")
 	}
