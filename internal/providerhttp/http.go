@@ -32,6 +32,16 @@ func (e StatusError) Unwrap() error {
 	}
 }
 
+// StepError names the failed stage of a multi-request provider call, so logs can show it without the provider's response text.
+type StepError struct {
+	Step string
+	Err  error
+}
+
+func (e StepError) Error() string { return e.Step + ": " + e.Err.Error() }
+
+func (e StepError) Unwrap() error { return e.Err }
+
 func NewPost(ctx context.Context, endpoint, contentType, authorization string, body []byte) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {

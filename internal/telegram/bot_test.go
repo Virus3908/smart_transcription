@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"smart_transcription/internal/app"
+	"smart_transcription/internal/commands"
 )
 
 type transportFunc func(*http.Request) (*http.Response, error)
@@ -391,6 +392,32 @@ func (h *fakeHandler) Upload(_ context.Context, user, message int64, file app.Fi
 		h.t.Fatalf("unexpected upload: %d %d %+v", user, message, file)
 	}
 	return "Встреча №1 принята", nil
+}
+
+func TestSetMenu(t *testing.T) {
+	var logs strings.Builder
+	bot := New("1:fixture", &fakeHandler{t: t}, slog.New(slog.NewTextHandler(&logs, nil)), time.Second)
+	var sent struct{ Commands []commands.MenuCommand }
+	status := http.StatusOK
+	bot.api.http.Transport = transportFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/bot1:fixture/setMyCommands" || json.NewDecoder(req.Body).Decode(&sent) != nil {
+			t.Errorf("unexpected menu request %s", req.URL.Path)
+		}
+		body := `{"ok":true,"result":true}`
+		if status != http.StatusOK {
+			body = `{"ok":false,"error_code":400}`
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	bot.SetMenu(context.Background())
+	if len(sent.Commands) != len(commands.Menu) || sent.Commands[0] != commands.Menu[0] || logs.Len() != 0 {
+		t.Fatalf("menu %+v, logs %q", sent.Commands, logs.String())
+	}
+	status = http.StatusBadRequest
+	bot.SetMenu(context.Background())
+	if !strings.Contains(logs.String(), "telegram menu not updated") {
+		t.Fatalf("menu failure not logged: %q", logs.String())
+	}
 }
 
 func TestTelegramMessageAndFile(t *testing.T) {

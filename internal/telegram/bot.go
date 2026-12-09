@@ -54,6 +54,16 @@ func New(token string, h handler, log *slog.Logger, timeout time.Duration) *Bot 
 	return &Bot{api: newClient(token), handler: h, log: log, requestTimeout: timeout}
 }
 
+// SetMenu publishes the command list that Telegram shows in the menu button.
+// The bot keeps working without it, so a failure is only logged.
+func (b *Bot) SetMenu(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, b.requestTimeout)
+	defer cancel()
+	if err := b.api.call(ctx, "setMyCommands", map[string]any{"commands": commands.Menu}, nil); err != nil {
+		b.log.Warn("telegram menu not updated", "error", err.Error())
+	}
+}
+
 func (b *Bot) handle(ctx context.Context, m *message) {
 	if m == nil || m.Chat.Type != "private" || m.From.ID <= 0 || m.From.IsBot {
 		return

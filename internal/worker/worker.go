@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"smart_transcription/internal/app"
+	"smart_transcription/internal/providerhttp"
 )
 
 const (
@@ -133,7 +134,16 @@ func (p *Pool) call(ctx context.Context, job app.Job, provider, region string, r
 	err = callError(callCtx, err, text)
 	elapsed := time.Since(started).Milliseconds()
 	if err != nil {
-		p.log.Warn("provider failed", "meeting_id", job.ID, "provider", provider, "error_type", errorType(err), "duration_ms", elapsed)
+		attrs := []any{"meeting_id", job.ID, "provider", provider, "error_type", errorType(err), "duration_ms", elapsed}
+		var step providerhttp.StepError
+		if errors.As(err, &step) {
+			attrs = append(attrs, "step", step.Step)
+		}
+		var status providerhttp.StatusError
+		if errors.As(err, &status) {
+			attrs = append(attrs, "http_status", int(status))
+		}
+		p.log.Warn("provider failed", attrs...)
 		return "", err
 	}
 	p.log.Info("provider completed", "meeting_id", job.ID, "provider", provider, "duration_ms", elapsed)

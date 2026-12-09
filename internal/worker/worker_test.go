@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"smart_transcription/internal/app"
+	"smart_transcription/internal/providerhttp"
 )
 
 type fakeStore struct {
@@ -185,7 +186,9 @@ func (textSpeech) Transcribe(context.Context, app.File) (string, error) { return
 
 type failingLLM struct{ app.LLM }
 
-func (failingLLM) Summarize(context.Context, string) (string, error) { return "", app.ErrProviderLimit }
+func (failingLLM) Summarize(context.Context, string) (string, error) {
+	return "", providerhttp.StepError{Step: "oauth", Err: providerhttp.StatusError(429)}
+}
 
 type fixedLLM struct{ app.LLM }
 
@@ -210,7 +213,7 @@ func TestProviderCallsLogDuration(t *testing.T) {
 	store := recordingStore{failed: make(chan string, 1)}
 	New(store, textSpeech{}, failingLLM{}, log, 1, time.Second, time.Second).
 		process(context.Background(), app.Job{ID: 2, ClaimToken: "test"})
-	if want := `msg="provider failed" meeting_id=2 provider=llm error_type=provider_limit duration_ms=`; !strings.Contains(logs.String(), want) {
+	if want := `msg="provider failed" meeting_id=2 provider=llm error_type=provider_limit duration_ms=`; !strings.Contains(logs.String(), want) || !strings.Contains(logs.String(), "step=oauth http_status=429") {
 		t.Fatalf("log lacks %q:\n%s", want, &logs)
 	}
 	if reason := <-store.failed; !strings.Contains(reason, app.ErrProviderLimit.Error()) {

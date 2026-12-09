@@ -91,14 +91,14 @@ func (s *oauthTokens) token(ctx context.Context, rejected string) (string, error
 	s.cached = ""
 	data, err := providerhttp.Post(ctx, s.http, 64<<10, func() (*http.Request, error) { return s.request(ctx) })
 	if err != nil {
-		return "", err
+		return "", providerhttp.StepError{Step: "oauth", Err: err}
 	}
 	var token struct {
 		Access  string `json:"access_token"`
 		Expires int64  `json:"expires_at"`
 	}
 	if json.Unmarshal(data, &token) != nil || strings.TrimSpace(token.Access) == "" || strings.ContainsAny(token.Access, " \t\r\n") {
-		return "", app.ErrUnavailable
+		return "", providerhttp.StepError{Step: "oauth_response", Err: app.ErrUnavailable}
 	}
 	// OAuth deployments report Unix time in milliseconds or seconds.
 	expiry := time.UnixMilli(token.Expires)
@@ -106,7 +106,7 @@ func (s *oauthTokens) token(ctx context.Context, rejected string) (string, error
 		expiry = time.Unix(token.Expires, 0)
 	}
 	if !expiry.After(time.Now()) {
-		return "", app.ErrUnavailable
+		return "", providerhttp.StepError{Step: "oauth_expiry", Err: app.ErrUnavailable}
 	}
 	s.cached, s.expiry = token.Access, expiry
 	return s.cached, nil

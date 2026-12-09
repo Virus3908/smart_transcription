@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +45,21 @@ func (r *repo) Search(_ context.Context, user int64, query string) ([]app.Meetin
 }
 
 func (r *repo) SaveAnswer(context.Context, int64, int64, string, string) error { return nil }
+
+func (r *repo) List(_ context.Context, user, _ int64) ([]app.Meeting, error) {
+	if user != 7 {
+		return nil, nil
+	}
+	return []app.Meeting{{ID: 42, Status: app.Completed, Summary: "релиз"}, {ID: 41, Status: app.Failed}, {ID: 40, Status: app.Processing}}, nil
+}
+
+func (r *repo) Status(_ context.Context, _, id int64) (app.Meeting, error) {
+	statuses := map[int64]app.Status{42: app.Completed, 41: app.Failed, 40: app.Processing}
+	if _, ok := statuses[id]; !ok {
+		return app.Meeting{}, app.ErrNotFound
+	}
+	return app.Meeting{ID: id, Status: statuses[id]}, nil
+}
 
 type extraRepo struct {
 	repo
@@ -120,8 +136,8 @@ func TestExtraCommands(t *testing.T) {
 	run(7, "/share 42 tg:7", "", app.ErrInput)
 	run(7, "/share 42", "", app.ErrInput)
 
-	run(7, "/history 42", "Следующая страница /history 42 96", nil)
-	run(7, "/history 42 96", "вопрос 0", nil)
+	run(7, "/history 42", "Следующая страница /history_42_96", nil)
+	run(7, "/history_42_96", "вопрос 0", nil)
 	if r.before != 96 {
 		t.Fatalf("history cursor %d", r.before)
 	}
@@ -184,6 +200,27 @@ func TestErrorMessage(t *testing.T) {
 	}
 }
 
+func TestParseTappableCommands(t *testing.T) {
+	for _, tc := range []struct{ text, command, arg string }{
+		{"/status_2", "status", "2"},
+		{"/history_42_96", "history", "42 96"},
+		{"/STATUS_2@meeting_bot", "status", "2"},
+		{"/status 2", "status", "2"},
+		{"/status_", "status_", ""},
+		{"/get_x", "get_x", ""},
+		{"/status_-2", "status_-2", ""},
+	} {
+		if command, arg := Parse(tc.text); command != tc.command || arg != tc.arg {
+			t.Errorf("Parse(%q) = %q, %q; want %q, %q", tc.text, command, arg, tc.command, tc.arg)
+		}
+	}
+	for _, item := range Menu {
+		if !regexp.MustCompile(`^[a-z0-9_]{1,32}$`).MatchString(item.Command) || item.Description == "" {
+			t.Errorf("invalid Telegram menu entry %+v", item)
+		}
+	}
+}
+
 func TestCommands(t *testing.T) {
 	ctx := context.Background()
 	r := &repo{}
@@ -201,8 +238,21 @@ func TestCommands(t *testing.T) {
 		{"/get 42", 7, demo.Transcript, nil},
 		{"/get 42", 8, "", app.ErrNotFound},
 		{"/status -42", 7, "", app.ErrInput},
-		{"/get", 7, "", app.ErrInput},
-		{"/find  ", 7, "", app.ErrInput},
+		{"/get_42", 7, demo.Transcript, nil},
+		{"/get_42@meeting_bot", 7, demo.Transcript, nil},
+		{"/get_x", 7, "Неизвестная команда", nil},
+		{"/status_42", 7, "Выжимка /get_42 · Файл /export_42 · История /history_42", nil},
+		{"/status_41", 7, "Повторить /retry_41", nil},
+		{"/status_40", 7, "Обновить статус /status_40", nil},
+		{"/list", 7, "релиз\n/get_42\n\n№41", nil},
+		{"/list", 7, "/retry_41 · /status_41", nil},
+		{"/get", 7, "Выберите встречу:", nil},
+		{"/retry", 7, "Выберите встречу:\n\n№41", nil},
+		{"/retry", 8, "нет неудачных обработок", nil},
+		{"/delete", 7, "Удалить: /delete 42", nil},
+		{"/get", 8, "Встреч в списке нет", nil},
+		{"/find  ", 7, "/find релиз", nil},
+		{"/chat", 7, "/chat #2", nil},
 		{"/chat #42", 7, "", app.ErrInput},
 		{"/chat #42 Когда релиз?", 7, "пятницу", nil},
 		{"/other", 7, "Неизвестная команда", nil},
@@ -219,7 +269,7 @@ func TestCommands(t *testing.T) {
 		t.Fatalf("empty upload: %v, wakes=%d", err, woken)
 	}
 	got, err := c.Upload(ctx, 8, 1, app.File{Name: "test.txt", Data: []byte("hello")})
-	if err != nil || !strings.Contains(got, "/status 42") || r.createdFor != 8 || woken != 1 {
+	if err != nil || !strings.Contains(got, "/status_42") || r.createdFor != 8 || woken != 1 {
 		t.Fatalf("upload: %q, %v, owner=%d, wakes=%d", got, err, r.createdFor, woken)
 	}
 }

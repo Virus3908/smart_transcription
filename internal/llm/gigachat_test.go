@@ -14,12 +14,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"smart_transcription/internal/app"
+	"smart_transcription/internal/providerhttp"
 )
 
 func TestGigaChatTokenLifecycle(t *testing.T) {
@@ -124,7 +126,8 @@ func TestGigaChatOAuthFailure(t *testing.T) {
 		c.oauth.endpoint, c.endpoint = server.URL+"/oauth", server.URL+"/chat"
 		_, err = c.Summarize(context.Background(), "встреча")
 		server.Close()
-		if !errors.Is(err, tc.want) {
+		var step providerhttp.StepError
+		if !errors.Is(err, tc.want) || !errors.As(err, &step) || !strings.HasPrefix(step.Step, "oauth") {
 			t.Fatalf("status %d: %v", tc.status, err)
 		}
 	}

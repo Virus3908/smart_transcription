@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -19,7 +20,28 @@ const Help = "Пришлите голосовое сообщение, аудио
 	"/chat #ID вопрос — вопрос по выбранной встрече\n/retry ID — повторить неуспешную обработку\n" +
 	"/export ID — скачать транскрипцию\n/delete ID — удалить свою встречу\n" +
 	"/share ID получатель · /unshare ID получатель — выдать или отозвать доступ на чтение\n" +
-	"/whoami — ваш ID для обмена\n/history ID — мои вопросы и ответы\n/health — связь с БД\n/metrics — мои задачи"
+	"/whoami — ваш ID для обмена\n/history ID — мои вопросы и ответы\n/health — связь с БД\n/metrics — мои задачи\n\n" +
+	"ID можно писать через подчёркивание: /status_2 — так команды в ответах бота открываются одним нажатием."
+
+// MenuCommand is an entry of the bot menu that Telegram shows next to the input field.
+type MenuCommand struct {
+	Command     string `json:"command"`
+	Description string `json:"description"`
+}
+
+var Menu = []MenuCommand{
+	{"list", "Мои встречи"},
+	{"find", "Поиск по встречам"},
+	{"chat", "Вопрос по последней встрече"},
+	{"status", "Статус встречи"},
+	{"get", "Выжимка и транскрипция"},
+	{"export", "Скачать транскрипцию"},
+	{"retry", "Повторить обработку"},
+	{"history", "Мои вопросы по встрече"},
+	{"whoami", "Мой ID для обмена"},
+	{"metrics", "Статистика задач"},
+	{"help", "Справка"},
+}
 
 type Controller struct {
 	service *app.Service
@@ -39,7 +61,17 @@ func (c *Controller) Upload(ctx context.Context, user, message int64, file app.F
 		return "", err
 	}
 	c.wake()
-	return fmt.Sprintf("Встреча №%d принята. Проверьте /status %d.", id, id), nil
+	return fmt.Sprintf("Встреча №%d принята. Статус: /status_%d", id, id), nil
+}
+
+// link formats a command with arguments so that Telegram renders it as one tappable command.
+func link(command string, args ...int64) string {
+	var b strings.Builder
+	b.WriteString("/" + command)
+	for _, arg := range args {
+		fmt.Fprintf(&b, "_%d", arg)
+	}
+	return b.String()
 }
 
 func split(text string) (string, string) {
@@ -63,7 +95,14 @@ func Parse(text string) (string, string) {
 	command, arg := split(text)
 	command = strings.TrimPrefix(strings.ToLower(command), "/")
 	command, _, _ = strings.Cut(command, "@")
-
+	// "/status_2" is the tappable form of "/status 2".
+	if name, ids, ok := strings.Cut(command, "_"); ok && ids != "" {
+		parts := strings.Split(ids, "_")
+		if !slices.ContainsFunc(parts, func(part string) bool { _, err := strconv.ParseUint(part, 10, 63); return err != nil }) {
+			command = name
+			arg = strings.TrimSpace(strings.Join(parts, " ") + " " + arg)
+		}
+	}
 	return command, arg
 }
 
@@ -119,6 +158,9 @@ func (c *Controller) Text(ctx context.Context, user int64, text string) (string,
 		}
 		return "Доступ отозван.", nil
 	case "history":
+		if arg == "" {
+			return c.pick(ctx, user, command)
+		}
 		return c.history(ctx, user, arg)
 	case "start":
 		return "Помощник по конспектированию встреч\n\n" + Help, nil
@@ -134,17 +176,26 @@ func (c *Controller) Text(ctx context.Context, user int64, text string) (string,
 			before = id
 		}
 		meetings, err := c.service.List(ctx, user, before)
-		return formatList(meetings, false), err
+		return formatList(meetings, false, ""), err
 	case "find":
+		if arg == "" {
+			return "Напишите фразу после команды, например: /find релиз", nil
+		}
 		meetings, err := c.service.Find(ctx, user, arg)
-		return formatList(meetings, true), err
+		return formatList(meetings, true, ""), err
 	case "status", "get", "retry", "delete", "export":
+		if arg == "" {
+			return c.pick(ctx, user, command)
+		}
 		id, err := parseID(arg)
 		if err != nil {
 			return "", err
 		}
 		return c.byID(ctx, user, id, command)
 	case "chat":
+		if arg == "" {
+			return "Задайте вопрос после команды: /chat Когда релиз?\nДля конкретной встречи: /chat #2 Когда релиз?", nil
+		}
 		var id int64
 		if strings.HasPrefix(arg, "#") {
 			first, question := split(arg)
@@ -177,7 +228,7 @@ func (c *Controller) byID(ctx context.Context, user, id int64, command string) (
 			return "", err
 		}
 		c.wake()
-		return fmt.Sprintf("Встреча №%d снова в очереди. Проверьте /status %d.", id, id), nil
+		return fmt.Sprintf("Встреча №%d снова в очереди. Статус: %s", id, link("status", id)), nil
 	}
 	if command == "status" {
 		m, err := c.service.Status(ctx, user, id)
@@ -189,7 +240,7 @@ func (c *Controller) byID(ctx context.Context, user, id int64, command string) (
 		if m.Error != "" {
 			response += "\nОшибка: " + m.Error
 		}
-		return response, nil
+		return response + "\n\n" + actions(m), nil
 	}
 	m, err := c.service.Get(ctx, user, id)
 	if err != nil {
@@ -201,7 +252,7 @@ func (c *Controller) byID(ctx context.Context, user, id int64, command string) (
 	if command == "export" {
 		return m.Transcript, nil
 	}
-	response := fmt.Sprintf("Встреча №%d — %s\n\n", m.ID, m.Name)
+	response := fmt.Sprintf("Встреча №%d — %s\n%s\n\n", m.ID, m.Name, actions(m))
 	if m.Summary != "" {
 		response += "Выжимка\n" + m.Summary + "\n\n"
 	}
@@ -233,12 +284,45 @@ func (c *Controller) history(ctx context.Context, user int64, arg string) (strin
 		fmt.Fprintf(&b, "Вопрос: %s\nОтвет: %s\n\n", item.Question, item.Answer)
 	}
 	if len(items) > app.HistoryPageSize {
-		fmt.Fprintf(&b, "Следующая страница /history %d %d", id, items[app.HistoryPageSize-1].ID)
+		fmt.Fprintf(&b, "Следующая страница %s", link("history", id, items[app.HistoryPageSize-1].ID))
 	}
 	return strings.TrimSpace(b.String()), nil
 }
 
-func formatList(meetings []app.Meeting, search bool) string {
+// actions lists the next steps for a meeting in its current status.
+func actions(m app.Meeting) string {
+	switch m.Status {
+	case app.Completed:
+		return fmt.Sprintf("Выжимка %s · Файл %s · История %s\nВопрос: /chat #%d текст вопроса",
+			link("get", m.ID), link("export", m.ID), link("history", m.ID), m.ID)
+	case app.Failed:
+		return fmt.Sprintf("Повторить %s · Статус %s", link("retry", m.ID), link("status", m.ID))
+	default:
+		return "Обновить статус " + link("status", m.ID)
+	}
+}
+
+// pick answers a menu command sent without an ID with the user's meetings to choose from.
+func (c *Controller) pick(ctx context.Context, user int64, command string) (string, error) {
+	meetings, err := c.service.List(ctx, user, 0)
+	if err != nil {
+		return "", err
+	}
+	if command == "retry" {
+		meetings = slices.DeleteFunc(meetings, func(m app.Meeting) bool { return m.Status != app.Failed })
+		if len(meetings) == 0 {
+			return "Среди последних встреч нет неудачных обработок.", nil
+		}
+	}
+	if len(meetings) == 0 {
+		return formatList(meetings, false, command), nil
+	}
+	return "Выберите встречу:\n\n" + formatList(meetings, false, command), nil
+}
+
+// formatList renders meetings with tappable commands. A non-empty action replaces
+// the per-status command; deletion stays untappable so it cannot happen by accident.
+func formatList(meetings []app.Meeting, search bool, action string) string {
 	if len(meetings) == 0 {
 		if search {
 			return "По запросу ничего не найдено."
@@ -259,13 +343,29 @@ func formatList(meetings []app.Meeting, search bool) string {
 		if chars := []rune(description); len(chars) > 110 {
 			description = string(chars[:110]) + "…"
 		}
-		fmt.Fprintf(&out, "№%d · %s · %s\n%s\n\n", m.ID, m.CreatedAt.UTC().Format("02.01.2006"), m.Status, description)
+		var next string
+		switch {
+		case action == "delete":
+			next = fmt.Sprintf("Удалить: /delete %d", m.ID)
+		case action != "":
+			next = link(action, m.ID)
+		case m.Status == app.Completed:
+			next = link("get", m.ID)
+		case m.Status == app.Failed:
+			next = link("retry", m.ID) + " · " + link("status", m.ID)
+		default:
+			next = link("status", m.ID)
+		}
+		fmt.Fprintf(&out, "№%d · %s · %s\n%s\n%s\n\n", m.ID, m.CreatedAt.UTC().Format("02.01.2006"), m.Status, description, next)
 	}
 	if len(meetings) > count {
-		if search {
+		switch {
+		case search:
 			out.WriteString("Показаны 20 наиболее подходящих совпадений. Уточните запрос для более точного поиска.")
-		} else {
-			fmt.Fprintf(&out, "Следующая страница /list %d", meetings[count-1].ID)
+		case action == "":
+			fmt.Fprintf(&out, "Следующая страница %s", link("list", meetings[count-1].ID))
+		default:
+			fmt.Fprintf(&out, "Более ранние встречи: %s", link("list", meetings[count-1].ID))
 		}
 	}
 	return strings.TrimSpace(out.String())

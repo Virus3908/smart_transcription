@@ -112,7 +112,11 @@ func run(ctx context.Context, log *slog.Logger, mode string) error {
 	}
 	poll := func(ctx context.Context) error { <-ctx.Done(); return nil }
 	if mode == "telegram" {
-		poll = telegram.New(cfg.Token, controller, log, cfg.RequestTimeout).Run
+		bot := telegram.New(cfg.Token, controller, log, cfg.RequestTimeout)
+		poll = func(ctx context.Context) error {
+			bot.SetMenu(ctx)
+			return bot.Run(ctx)
+		}
 	}
 	return superviseInstance(ctx, dbpool, cfg.DBTimeout, log, func(ctx context.Context) error {
 		log.Info("bot started", "workers", cfg.Workers, "speech_provider", cfg.SpeechProvider, "llm_provider", cfg.LLMProvider)

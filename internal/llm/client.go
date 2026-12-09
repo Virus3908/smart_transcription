@@ -98,7 +98,7 @@ func (c *Client) complete(ctx context.Context, messages []message) (string, erro
 		data, err = send(key)
 	}
 	if err != nil {
-		return "", err
+		return "", providerhttp.StepError{Step: "chat", Err: err}
 	}
 	var result struct {
 		Choices []struct {
@@ -107,11 +107,18 @@ func (c *Client) complete(ctx context.Context, messages []message) (string, erro
 		} `json:"choices"`
 	}
 	if json.Unmarshal(data, &result) != nil || len(result.Choices) == 0 {
-		return "", app.ErrUnavailable
+		return "", providerhttp.StepError{Step: "chat_response", Err: app.ErrUnavailable}
 	}
 	first := result.Choices[0]
-	if (first.FinishReason != "" && first.FinishReason != "stop") || !app.ValidText(first.Message.Content) {
-		return "", app.ErrUnavailable
+	switch first.FinishReason {
+	case "", "stop":
+	case "length", "blacklist", "content_filter", "error":
+		return "", providerhttp.StepError{Step: "chat_finish_" + first.FinishReason, Err: app.ErrUnavailable}
+	default:
+		return "", providerhttp.StepError{Step: "chat_finish_other", Err: app.ErrUnavailable}
+	}
+	if !app.ValidText(first.Message.Content) {
+		return "", providerhttp.StepError{Step: "chat_content", Err: app.ErrUnavailable}
 	}
 	return strings.TrimSpace(first.Message.Content), nil
 }
