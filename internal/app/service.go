@@ -25,14 +25,16 @@ const (
 )
 
 var (
-	ErrNotFound    = errors.New("встреча не найдена")
-	ErrNotReady    = errors.New("материалы ещё не готовы")
-	ErrNoContext   = errors.New("нет завершённых встреч")
-	ErrNotFailed   = errors.New("повторить можно только задачу со статусом failed")
-	ErrInvalidFile = errors.New("файл пустой или превышает 20 МБ")
-	ErrInput       = errors.New("проверьте аргументы команды")
-	ErrUnavailable = errors.New("сервис временно недоступен")
-	ErrTimeout     = errors.New("операция не завершилась вовремя")
+	ErrNotFound       = errors.New("встреча не найдена")
+	ErrNotReady       = errors.New("материалы ещё не готовы")
+	ErrNoContext      = errors.New("нет завершённых встреч")
+	ErrNotFailed      = errors.New("повторить можно только задачу со статусом failed")
+	ErrInvalidFile    = errors.New("файл пустой или превышает 20 МБ")
+	ErrInput          = errors.New("проверьте аргументы команды")
+	ErrUnavailable    = errors.New("сервис временно недоступен")
+	ErrProviderLimit  = errors.New("достигнут лимит запросов или квота LLM-сервиса")
+	ErrProviderAccess = errors.New("LLM-сервис отклонил доступ")
+	ErrTimeout        = errors.New("операция не завершилась вовремя")
 )
 
 type File struct {
@@ -60,6 +62,7 @@ type Repository interface {
 	Create(context.Context, int64, int64, File) (int64, error)
 	List(context.Context, int64, int64) ([]Meeting, error)
 	Get(context.Context, int64, int64) (Meeting, error)
+	Status(context.Context, int64, int64) (Meeting, error)
 	Search(context.Context, int64, string) ([]Meeting, error)
 	LatestCompleted(context.Context, int64) (Meeting, error)
 	Retry(context.Context, int64, int64) error
@@ -70,8 +73,8 @@ type JobStore interface {
 	SaveTranscript(context.Context, int64, string, string) error
 	SaveSummary(context.Context, int64, string, string) error
 	Complete(context.Context, int64, string) error
-	Fail(context.Context, int64, string, string) error
-	Requeue(context.Context, int64, string) error
+	Fail(context.Context, int64, string, string) (changed bool, err error)
+	Requeue(context.Context, int64, string) (changed bool, err error)
 }
 
 type Speech interface {
@@ -121,6 +124,10 @@ func (s *Service) Get(ctx context.Context, user, id int64) (Meeting, error) {
 	return s.repo.Get(ctx, user, id)
 }
 
+func (s *Service) Status(ctx context.Context, user, id int64) (Meeting, error) {
+	return s.repo.Status(ctx, user, id)
+}
+
 func (s *Service) Find(ctx context.Context, user int64, query string) ([]Meeting, error) {
 	if !ValidQuery(query) {
 		return nil, ErrInput
@@ -155,6 +162,9 @@ func (s *Service) Chat(ctx context.Context, user, id int64, question string) (in
 	answer, err := s.llm.Answer(callCtx, meeting.Transcript, question)
 	if err != nil || callCtx.Err() != nil || !ValidText(answer) {
 		s.log.Warn("llm answer failed", "meeting_id", meeting.ID)
+		if errors.Is(err, ErrProviderLimit) || errors.Is(err, ErrProviderAccess) {
+			return 0, "", err
+		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			return 0, "", ErrTimeout
 		}

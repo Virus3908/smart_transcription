@@ -77,20 +77,23 @@ func (s *Store) Complete(ctx context.Context, id int64, token string) error {
 	return transition(ctx, s.pool, id, token, app.Summarized, app.Completed)
 }
 
-func (s *Store) Fail(ctx context.Context, id int64, token, description string) error {
-	_, err := s.pool.Exec(ctx, `
+func (s *Store) Fail(ctx context.Context, id int64, token, description string) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE jobs SET status = 'failed', updated_at = now(), error = $2, claim_token = NULL
         WHERE meeting_id = $1 AND claim_token = $3 AND status IN ('processing', 'transcribed', 'summarized')`, id, description, token)
-	return err
+	return err == nil && tag.RowsAffected() == 1, err
 }
 
-func (s *Store) Requeue(ctx context.Context, id int64, token string) error {
-	_, err := s.pool.Exec(ctx, `
+func (s *Store) Requeue(ctx context.Context, id int64, token string) (bool, error) {
+	var changed bool
+	err := s.pool.QueryRow(ctx, `
 		WITH reset AS (
 			UPDATE jobs SET status = 'created', updated_at = now(), claim_token = NULL
 			WHERE meeting_id = $1 AND claim_token = $2
             AND status IN ('processing', 'transcribed', 'summarized') RETURNING meeting_id
+		), deleted AS (
+			DELETE FROM materials USING reset WHERE materials.meeting_id = reset.meeting_id
 		)
-		DELETE FROM materials USING reset WHERE materials.meeting_id = reset.meeting_id`, id, token)
-	return err
+		SELECT EXISTS (SELECT 1 FROM reset)`, id, token).Scan(&changed)
+	return err == nil && changed, err
 }

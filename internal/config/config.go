@@ -11,6 +11,7 @@ import (
 type Config struct {
 	Token, DatabaseURL                         string
 	SpeechProvider, LLMProvider                string
+	OpenAIBaseURL, OpenAIModel, OpenAIKey      string
 	Workers                                    int
 	ProviderTimeout, DBTimeout, RequestTimeout time.Duration
 }
@@ -21,6 +22,11 @@ func Load() (Config, error) {
 	c := Config{
 		Token: os.Getenv("TELEGRAM_BOT_TOKEN"), DatabaseURL: os.Getenv("DATABASE_URL"),
 		SpeechProvider: value("SPEECH_PROVIDER", "mock"), LLMProvider: value("LLM_PROVIDER", "mock"),
+	}
+	if c.LLMProvider == "openai" {
+		c.OpenAIBaseURL = value("OPENAI_BASE_URL", "https://api.openai.com/v1")
+		c.OpenAIModel = os.Getenv("OPENAI_MODEL")
+		c.OpenAIKey = os.Getenv("OPENAI_API_KEY")
 	}
 	if !tokenPattern.MatchString(c.Token) {
 		return c, fmt.Errorf("укажите корректный TELEGRAM_BOT_TOKEN")

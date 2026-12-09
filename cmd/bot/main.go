@@ -10,16 +10,26 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"smart_transcription/internal/app"
 	"smart_transcription/internal/commands"
 	"smart_transcription/internal/config"
 	"smart_transcription/internal/demo"
+	"smart_transcription/internal/openai"
 	"smart_transcription/internal/postgres"
 	"smart_transcription/internal/telegram"
 	"smart_transcription/internal/worker"
 )
+
+const (
+	lockCheckInterval = 2 * time.Second
+	minReconnectDelay = time.Second
+	maxReconnectDelay = 10 * time.Second
+)
+
+var errInstanceLockLost = errors.New("потеряно соединение с блокировкой экземпляра PostgreSQL")
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -32,7 +42,7 @@ func main() {
 	log.Info("bot stopped")
 }
 
-func run(parent context.Context, log *slog.Logger) error {
+func run(ctx context.Context, log *slog.Logger) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -41,9 +51,6 @@ func run(parent context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-
 	dbConfig, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
 		return errors.New("некорректный DATABASE_URL")
@@ -55,85 +62,176 @@ func run(parent context.Context, log *slog.Logger) error {
 	}
 	defer dbpool.Close()
 
-	startup, stopStartup := context.WithTimeout(ctx, max(30*time.Second, cfg.DBTimeout))
-	defer stopStartup()
-	lock, err := dbpool.Acquire(startup)
-	if err != nil {
-		return errors.New("не удалось подключиться к PostgreSQL")
-	}
-	lockConn := lock.Hijack()
-	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), cfg.DBTimeout)
-		defer cancel()
-		_ = lockConn.Close(closeCtx)
-	}()
-	var acquired bool
-	if err := lockConn.QueryRow(startup, "SELECT pg_try_advisory_lock(179321, 2)").Scan(&acquired); err != nil {
-		return errors.New("не удалось получить блокировку экземпляра в PostgreSQL")
-	}
-	if !acquired {
-		return errors.New("бот уже запущен с этой базой")
-	}
-
 	store := postgres.New(dbpool)
-	if err := store.Migrate(startup); err != nil {
-		logDBError(log, err)
-		return errors.New("не удалось применить миграции PostgreSQL")
-	}
-	if err := store.Recover(startup); err != nil {
-		logDBError(log, err)
-		return errors.New("не удалось восстановить очередь PostgreSQL")
-	}
-	stopStartup()
-
 	service := app.New(store, llm, log, cfg.ProviderTimeout)
 	workers := worker.New(store, speech, llm, log, cfg.Workers, cfg.ProviderTimeout, cfg.DBTimeout)
 	controller := commands.New(service, workers.Wake)
 	bot := telegram.New(cfg.Token, controller, log, cfg.RequestTimeout)
+	return superviseInstance(ctx, dbpool, cfg.DBTimeout, log, func(ctx context.Context) error {
+		log.Info("bot started", "workers", cfg.Workers, "speech_provider", cfg.SpeechProvider, "llm_provider", cfg.LLMProvider)
+		return serveInstance(ctx, workers.Run, bot.Run)
+	})
+}
 
+func superviseInstance(ctx context.Context, pool *pgxpool.Pool, dbTimeout time.Duration, log *slog.Logger, serve func(context.Context) error) error {
+	var reconnectDelay time.Duration
+	for ctx.Err() == nil {
+		if reconnectDelay > 0 {
+			timer := time.NewTimer(reconnectDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+		}
+
+		lockConn, err := openInstance(ctx, pool, dbTimeout, log, reconnectDelay == 0)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			if reconnectDelay == 0 {
+				return err
+			}
+			reconnectDelay = min(reconnectDelay*2, maxReconnectDelay)
+			log.Warn("postgres instance recovery failed", "error", err.Error(), "retry_in", reconnectDelay.String())
+			continue
+		}
+		if ctx.Err() == nil {
+			err = runLockSession(ctx, lockConn, dbTimeout, serve)
+		}
+		closeInstanceLock(lockConn, dbTimeout)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !errors.Is(err, errInstanceLockLost) {
+			return err
+		}
+		reconnectDelay = minReconnectDelay
+		log.Warn("postgres instance lock lost", "retry_in", reconnectDelay.String())
+	}
+	return nil
+}
+
+func openInstance(ctx context.Context, pool *pgxpool.Pool, dbTimeout time.Duration, log *slog.Logger, first bool) (*pgx.Conn, error) {
+	timeout := dbTimeout
+	if first {
+		timeout = max(30*time.Second, timeout)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	lock, err := pool.Acquire(ctx)
+	if err != nil {
+		return nil, errors.New("не удалось подключиться к PostgreSQL")
+	}
+	lockConn := lock.Hijack()
+	ready := false
+	defer func() {
+		if !ready {
+			closeInstanceLock(lockConn, dbTimeout)
+		}
+	}()
+	var acquired bool
+	if err := lockConn.QueryRow(ctx, "SELECT pg_try_advisory_lock(179321, 2)").Scan(&acquired); err != nil {
+		return nil, errors.New("не удалось получить блокировку экземпляра в PostgreSQL")
+	}
+	if !acquired {
+		return nil, errors.New("бот уже запущен с этой базой")
+	}
+
+	if first {
+		if err := postgres.New(pool).Migrate(ctx); err != nil {
+			logDBError(log, err)
+			return nil, errors.New("не удалось применить миграции PostgreSQL")
+		}
+	}
+	if err := postgres.Recover(ctx, lockConn); err != nil {
+		logDBError(log, err)
+		return nil, errors.New("не удалось восстановить очередь PostgreSQL")
+	}
+	ready = true
+	return lockConn, nil
+}
+
+func closeInstanceLock(conn *pgx.Conn, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	_ = conn.Close(ctx)
+}
+
+func serveInstance(ctx context.Context, workers func(context.Context), poll func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		workers.Run(ctx)
+		workers(ctx)
 	}()
-	lockDone := make(chan error, 1)
+	err := poll(ctx)
+	cancel()
+	<-done
+	return err
+}
+
+func runLockSession(ctx context.Context, conn *pgx.Conn, dbTimeout time.Duration, serve func(context.Context) error) error {
+	session, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	// Keep the lock connection alive while the workers finish shutdown cleanup.
+	lockCtx := context.WithoutCancel(ctx)
+	stopWatch := make(chan struct{})
+	done := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(2 * time.Second)
+		defer close(done)
+		ticker := time.NewTicker(lockCheckInterval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
-				lockDone <- nil
+			case <-stopWatch:
 				return
 			case <-ticker.C:
-				check, cancelCheck := context.WithTimeout(ctx, cfg.DBTimeout)
-				err := lockConn.Ping(check)
-				cancelCheck()
-				if err != nil && ctx.Err() == nil {
-					lockDone <- errors.New("потеряно соединение с блокировкой экземпляра PostgreSQL")
-					cancel()
+				if pingInstance(lockCtx, conn, dbTimeout) != nil {
+					stop(errInstanceLockLost)
 					return
 				}
 			}
 		}
 	}()
-
-	log.Info("bot started", "workers", cfg.Workers, "speech_provider", cfg.SpeechProvider, "llm_provider", cfg.LLMProvider)
-	err = bot.Run(ctx)
-	cancel()
+	err := serve(session)
+	close(stopWatch)
 	<-done
-	lockErr := <-lockDone
-	return errors.Join(err, lockErr)
+	if errors.Is(context.Cause(session), errInstanceLockLost) {
+		return errInstanceLockLost
+	}
+	// Another instance can start polling and cause a Telegram conflict before the next lock check.
+	if err != nil && ctx.Err() == nil && pingInstance(ctx, conn, dbTimeout) != nil {
+		return errInstanceLockLost
+	}
+	return err
+}
+
+func pingInstance(ctx context.Context, conn *pgx.Conn, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return conn.Ping(ctx)
 }
 
 func providers(cfg config.Config) (app.Speech, app.LLM, error) {
 	if cfg.SpeechProvider != "mock" {
 		return nil, nil, fmt.Errorf("SPEECH_PROVIDER поддерживает значение mock")
 	}
-	if cfg.LLMProvider != "mock" {
-		return nil, nil, fmt.Errorf("LLM_PROVIDER поддерживает значение mock")
+	speech := demo.Speech{Delay: 2 * time.Second}
+	switch cfg.LLMProvider {
+	case "mock":
+		return speech, demo.LLM{}, nil
+	case "openai":
+		llm, err := openai.New(cfg.OpenAIBaseURL, cfg.OpenAIModel, cfg.OpenAIKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		return speech, llm, nil
+	default:
+		return nil, nil, errors.New("LLM_PROVIDER поддерживает mock и openai")
 	}
-	return demo.Speech{Delay: 2 * time.Second}, demo.LLM{}, nil
 }
 
 func logDBError(log *slog.Logger, err error) {

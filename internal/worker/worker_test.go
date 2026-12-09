@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -17,20 +18,21 @@ type fakeStore struct {
 	next     atomic.Int64
 	requeued chan int64
 	failed   chan string
+	noChange bool
 }
 
 func (s *fakeStore) Claim(context.Context) (app.Job, error) {
 	return app.Job{ID: s.next.Add(1), ClaimToken: "test"}, nil
 }
 
-func (s *fakeStore) Requeue(_ context.Context, id int64, _ string) error {
+func (s *fakeStore) Requeue(_ context.Context, id int64, _ string) (bool, error) {
 	s.requeued <- id
-	return nil
+	return !s.noChange, nil
 }
 
-func (s *fakeStore) Fail(_ context.Context, _ int64, _, description string) error {
+func (s *fakeStore) Fail(_ context.Context, _ int64, _, description string) (bool, error) {
 	s.failed <- description
-	return nil
+	return !s.noChange, nil
 }
 
 type blockingSpeech struct {
@@ -92,4 +94,83 @@ func TestTimeoutBecomesFailure(t *testing.T) {
 	default:
 		t.Fatal("job was not marked as failed")
 	}
+}
+
+func TestFinishLogsOnlyChangedStatus(t *testing.T) {
+	for _, tt := range []struct {
+		status  app.Status
+		failure string
+	}{
+		{status: app.Created},
+		{status: app.Failed, failure: "processing failed"},
+	} {
+		t.Run(string(tt.status), func(t *testing.T) {
+			store := &fakeStore{noChange: true, requeued: make(chan int64, 2), failed: make(chan string, 2)}
+			var logs bytes.Buffer
+			pool := New(store, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)), 1, time.Second, time.Second)
+			job := app.Job{ID: 1, ClaimToken: "test"}
+
+			pool.finish(context.Background(), job, tt.failure)
+			if logs.Len() != 0 {
+				t.Fatalf("no-op produced logs: %s", &logs)
+			}
+
+			store.noChange = false
+			pool.finish(context.Background(), job, tt.failure)
+			if !strings.Contains(logs.String(), "status="+string(tt.status)) {
+				t.Fatalf("changed status was not logged: %s", &logs)
+			}
+		})
+	}
+}
+
+type idleStore struct {
+	app.JobStore
+	claims chan time.Time
+}
+
+func (s idleStore) Claim(context.Context) (app.Job, error) {
+	s.claims <- time.Now()
+	return app.Job{}, nil
+}
+
+func TestIdleWorkerBacksOffAndResetsOnWake(t *testing.T) {
+	store := idleStore{claims: make(chan time.Time, 10)}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pool := New(store, nil, nil, log, 1, time.Second, time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); pool.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("idle worker did not shut down")
+		}
+	}()
+
+	claim := func(timeout time.Duration) time.Time {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case claimedAt := <-store.claims:
+			return claimedAt
+		case <-timer.C:
+			t.Fatal("worker did not check the queue")
+			return time.Time{}
+		}
+	}
+
+	claim(time.Second)
+	second := claim(time.Second)
+	third := claim(2 * time.Second)
+	if elapsed := third.Sub(second); elapsed < 2*initialPollInterval {
+		t.Fatalf("worker polled after %s without backing off", elapsed)
+	}
+
+	pool.Wake()
+	claim(750 * time.Millisecond)
+	claim(750 * time.Millisecond)
 }

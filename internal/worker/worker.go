@@ -10,7 +10,11 @@ import (
 	"smart_transcription/internal/app"
 )
 
-const pollInterval = 500 * time.Millisecond
+const (
+	initialPollInterval = 500 * time.Millisecond
+	maxPollInterval     = 5 * time.Second
+	finalizeRetryDelay  = 500 * time.Millisecond
+)
 
 type Pool struct {
 	store       app.JobStore
@@ -48,8 +52,7 @@ func (p *Pool) Run(ctx context.Context) {
 }
 
 func (p *Pool) runWorker(ctx context.Context) {
-	ticker := time.NewTicker(pollInterval)
-	defer ticker.Stop()
+	pollInterval := initialPollInterval
 	for ctx.Err() == nil {
 		dbCtx, cancel := context.WithTimeout(ctx, p.dbTimeout)
 		job, err := p.store.Claim(dbCtx)
@@ -64,15 +67,20 @@ func (p *Pool) runWorker(ctx context.Context) {
 				p.finish(ctx, job, "")
 			}
 		case job.ID != 0:
+			pollInterval = initialPollInterval
 			p.Wake()
 			p.process(ctx, job)
 			continue
 		}
+		timer := time.NewTimer(pollInterval)
 		select {
 		case <-ctx.Done():
 		case <-p.wake:
-		case <-ticker.C:
+			pollInterval = initialPollInterval
+		case <-timer.C:
+			pollInterval = min(2*pollInterval, maxPollInterval)
 		}
+		timer.Stop()
 	}
 }
 
@@ -135,7 +143,12 @@ func (p *Pool) save(ctx context.Context, job app.Job, status app.Status, op func
 
 func (p *Pool) externalFailure(ctx context.Context, job app.Job, provider, description string, err error) {
 	p.log.Warn("provider failed", "meeting_id", job.ID, "provider", provider, "error_type", errorType(err))
-	if errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case errors.Is(err, app.ErrProviderLimit):
+		description += " (" + app.ErrProviderLimit.Error() + ")"
+	case errors.Is(err, app.ErrProviderAccess):
+		description += " (" + app.ErrProviderAccess.Error() + ")"
+	case errors.Is(err, context.DeadlineExceeded):
 		description += " (таймаут)"
 	}
 	p.finish(ctx, job, description)
@@ -153,24 +166,30 @@ func (p *Pool) finish(ctx context.Context, job app.Job, failure string) {
 		}
 		dbCtx, cancel := context.WithTimeout(base, p.dbTimeout)
 		var status app.Status
+		var changed bool
 		var err error
 		if failure == "" {
 			status = app.Created
-			err = p.store.Requeue(dbCtx, job.ID, job.ClaimToken)
+			changed, err = p.store.Requeue(dbCtx, job.ID, job.ClaimToken)
 		} else {
 			status = app.Failed
-			err = p.store.Fail(dbCtx, job.ID, job.ClaimToken, failure)
+			changed, err = p.store.Fail(dbCtx, job.ID, job.ClaimToken, failure)
 		}
 		cancel()
 		if err == nil {
-			p.status(job.ID, status)
+			if changed {
+				p.status(job.ID, status)
+				if status == app.Created && !shutdown {
+					p.Wake()
+				}
+			}
 			return
 		}
 		p.log.Error("job finalization failed", "meeting_id", job.ID, "error_type", errorType(err))
 		if shutdown {
 			return
 		}
-		timer := time.NewTimer(pollInterval)
+		timer := time.NewTimer(finalizeRetryDelay)
 		select {
 		case <-ctx.Done():
 		case <-timer.C:
@@ -189,6 +208,10 @@ func errorType(err error) string {
 		return "timeout"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
+	case errors.Is(err, app.ErrProviderLimit):
+		return "provider_limit"
+	case errors.Is(err, app.ErrProviderAccess):
+		return "provider_access"
 	default:
 		return "operation_failed"
 	}

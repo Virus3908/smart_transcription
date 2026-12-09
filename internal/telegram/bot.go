@@ -53,52 +53,6 @@ func New(token string, h handler, log *slog.Logger, timeout time.Duration) *Bot 
 	return &Bot{api: newClient(token), handler: h, log: log, requestTimeout: timeout}
 }
 
-func (b *Bot) Run(ctx context.Context) error {
-	var offset int64
-	params := struct {
-		Offset  int64    `json:"offset"`
-		Timeout int      `json:"timeout"`
-		Allowed []string `json:"allowed_updates"`
-	}{Timeout: 25, Allowed: []string{"message"}}
-
-	for ctx.Err() == nil {
-		params.Offset = offset
-		var updates []update
-		err := b.api.call(ctx, "getUpdates", params, &updates)
-		if err != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			wait := 2 * time.Second
-			var apiErr *apiError
-			if errors.As(err, &apiErr) {
-				if apiErr.code == 401 || apiErr.code == 404 || apiErr.code == 409 {
-					return err
-				}
-				if apiErr.retryAfter > 0 {
-					wait = time.Duration(apiErr.retryAfter) * time.Second
-				}
-			}
-			b.log.Warn("telegram polling failed", "error", err.Error())
-			timer := time.NewTimer(wait)
-			select {
-			case <-ctx.Done():
-			case <-timer.C:
-			}
-			timer.Stop()
-			continue
-		}
-		for _, update := range updates {
-			if ctx.Err() != nil {
-				return nil
-			}
-			b.handle(ctx, update.Message)
-			offset = update.ID + 1
-		}
-	}
-	return nil
-}
-
 func (b *Bot) handle(ctx context.Context, m *message) {
 	if m == nil || m.Chat.Type != "private" || m.From.ID <= 0 || m.From.IsBot {
 		return

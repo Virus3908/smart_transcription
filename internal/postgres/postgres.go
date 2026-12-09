@@ -56,9 +56,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	})
 }
 
-// Recover is called under the bot's exclusive instance lock before starting workers.
-func (s *Store) Recover(ctx context.Context) error {
-	_, err := s.pool.Exec(ctx, `
+// Recover runs on the session that holds the bot's exclusive instance lock.
+func Recover(ctx context.Context, conn *pgx.Conn) error {
+	_, err := conn.Exec(ctx, `
 		WITH reset AS (
 			UPDATE jobs SET status = 'created', updated_at = now(), claim_token = NULL
 			WHERE status IN ('processing', 'transcribed', 'summarized') RETURNING meeting_id
@@ -116,6 +116,19 @@ func scanMeeting(row pgx.Row) (app.Meeting, error) {
 
 func (s *Store) Get(ctx context.Context, user, id int64) (app.Meeting, error) {
 	return scanMeeting(s.pool.QueryRow(ctx, "SELECT "+meetingFields+" AND m.id = $2", user, id))
+}
+
+func (s *Store) Status(ctx context.Context, user, id int64) (app.Meeting, error) {
+	var m app.Meeting
+	err := s.pool.QueryRow(ctx, `
+		SELECT m.id, j.status, m.created_at, j.updated_at, coalesce(j.error, '')
+		FROM meetings m JOIN jobs j ON j.meeting_id = m.id
+		WHERE m.owner_id = $1 AND m.id = $2`, user, id).
+		Scan(&m.ID, &m.Status, &m.CreatedAt, &m.UpdatedAt, &m.Error)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = app.ErrNotFound
+	}
+	return m, err
 }
 
 func (s *Store) LatestCompleted(ctx context.Context, user int64) (app.Meeting, error) {

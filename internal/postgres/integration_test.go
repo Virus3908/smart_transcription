@@ -104,7 +104,11 @@ func TestMeetingLifecycle(t *testing.T) {
 	status(t, service, owner, id, app.Processing)
 	must(t, store.SaveTranscript(ctx, id, job.ClaimToken, "old transcript"))
 	status(t, service, owner, id, app.Transcribed)
-	must(t, store.Recover(ctx))
+	conn, err := db.Acquire(ctx)
+	must(t, err)
+	err = postgres.Recover(ctx, conn.Conn())
+	conn.Release()
+	must(t, err)
 	if m := status(t, service, owner, id, app.Created); m.Transcript != "" {
 		t.Fatal("recovery left partial material")
 	}
@@ -149,8 +153,15 @@ func TestMeetingLifecycle(t *testing.T) {
 	if !strings.Contains(result, demo.Transcript) || !strings.Contains(result, "Выжимка") {
 		t.Fatalf("missing transcript or summary: %s", result)
 	}
-	if m := status(t, service, owner, failed, app.Failed); m.Error == "" {
+	m := status(t, service, owner, failed, app.Failed)
+	if m.Error == "" {
 		t.Fatal("missing failure diagnostic")
+	}
+	meta, err := service.Status(ctx, owner, failed)
+	must(t, err)
+	if meta.ID != m.ID || meta.Status != m.Status || !meta.CreatedAt.Equal(m.CreatedAt) ||
+		!meta.UpdatedAt.Equal(m.UpdatedAt) || meta.Error != m.Error {
+		t.Fatalf("status metadata mismatch: %+v", meta)
 	}
 	if err := service.Retry(ctx, owner, id); !errors.Is(err, app.ErrNotFailed) {
 		t.Fatalf("retry completed meeting: %v", err)

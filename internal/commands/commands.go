@@ -117,17 +117,21 @@ func (c *Controller) byID(ctx context.Context, user, id int64, command string) (
 		c.wake()
 		return fmt.Sprintf("Встреча №%d снова в очереди. Проверьте /status %d.", id, id), nil
 	}
-	m, err := c.service.Get(ctx, user, id)
-	if err != nil {
-		return "", err
-	}
 	if command == "status" {
+		m, err := c.service.Status(ctx, user, id)
+		if err != nil {
+			return "", err
+		}
 		response := fmt.Sprintf("Встреча №%d — %s\nСоздана %s\nСтатус изменён %s", m.ID, m.Status,
 			m.CreatedAt.UTC().Format(time.RFC3339), m.UpdatedAt.UTC().Format(time.RFC3339))
 		if m.Error != "" {
 			response += "\nОшибка: " + m.Error
 		}
 		return response, nil
+	}
+	m, err := c.service.Get(ctx, user, id)
+	if err != nil {
+		return "", err
 	}
 	if m.Transcript == "" {
 		return "", app.ErrNotReady
@@ -173,7 +177,7 @@ func formatList(meetings []app.Meeting, search bool) string {
 }
 
 func ErrorMessage(err error) string {
-	for _, known := range []error{app.ErrNotFound, app.ErrNotReady, app.ErrNoContext, app.ErrNotFailed, app.ErrInvalidFile, app.ErrInput, app.ErrUnavailable, app.ErrTimeout} {
+	for _, known := range []error{app.ErrNotFound, app.ErrNotReady, app.ErrNoContext, app.ErrNotFailed, app.ErrInvalidFile, app.ErrInput, app.ErrUnavailable, app.ErrTimeout, app.ErrProviderLimit, app.ErrProviderAccess} {
 		if errors.Is(err, known) {
 			return known.Error()
 		}
