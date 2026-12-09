@@ -2,6 +2,7 @@
 !go.mod
 !go.sum
 !sqlc.yaml
+!Makefile
 !cmd/
 !cmd/**
 !internal/

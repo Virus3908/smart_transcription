@@ -5,11 +5,10 @@ COPY --from=sqlc /workspace/sqlc /usr/local/bin/sqlc
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY sqlc.yaml ./
+COPY Makefile sqlc.yaml ./
 COPY cmd/ cmd/
 COPY internal/ internal/
-RUN sqlc generate
-RUN CGO_ENABLED=0 go build -mod=readonly -trimpath -o /out/bot ./cmd/bot
+RUN make build BINARY=/out/bot
 
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

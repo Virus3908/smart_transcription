@@ -66,12 +66,10 @@ func (c *Controller) Upload(ctx context.Context, user, message int64, file app.F
 
 // link formats a command with arguments so that Telegram renders it as one tappable command.
 func link(command string, args ...int64) string {
-	var b strings.Builder
-	b.WriteString("/" + command)
 	for _, arg := range args {
-		fmt.Fprintf(&b, "_%d", arg)
+		command += "_" + strconv.FormatInt(arg, 10)
 	}
-	return b.String()
+	return "/" + command
 }
 
 func split(text string) (string, string) {

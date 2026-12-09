@@ -24,26 +24,27 @@
 3. Укажите `TELEGRAM_BOT_TOKEN` в `.env` и запустите оба сервиса.
 
    ```sh
-   docker compose up -d --build
-   docker compose logs -f bot
+   make up      # docker compose up -d --build --wait
+   make logs    # docker compose logs -f bot
    ```
 
-Compose запускает бота после проверки готовности PostgreSQL. В контейнере бот подключается к базе по имени сервиса `postgres`. Адрес можно переопределить через `COMPOSE_DATABASE_URL`. Команда `docker compose down` останавливает оба сервиса и сохраняет встречи в томе `postgres-data`.
+   Все цели Makefile с описаниями выводит `make help`.
+
+Compose запускает бота после проверки готовности PostgreSQL. В контейнере бот подключается к базе по имени сервиса `postgres`. Адрес можно переопределить через `COMPOSE_DATABASE_URL`. Команда `make down` (`docker compose down`) останавливает оба сервиса и сохраняет встречи в томе `postgres-data`.
 
 Для разработки можно запустить бота на хосте с Go 1.23+ и той же конфигурацией `.env`. Если контейнер бота уже работает, сначала выполните `docker compose stop bot`.
 
 Код доступа к БД генерируется [sqlc](https://docs.sqlc.dev/en/latest/overview/install.html) и не хранится в git. Docker-образ генерирует его сам при сборке. Для сборки на хосте установите sqlc 1.31.1 (`brew install sqlc` или `go install github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1`) и после клонирования, а также после изменения запросов или миграций выполните:
 
 ```sh
-go generate ./internal/postgres
+make generate    # go generate ./internal/postgres
 ```
 
+Цели `build`, `run`, `vet` и все цели тестов вызывают `generate` сами. Запуск на хосте поднимает PostgreSQL из `compose.yaml`, загружает `.env` и запускает бота в режиме `MODE` (по умолчанию `telegram`):
+
 ```sh
-docker compose up -d --wait postgres
-set -a
-. ./.env
-set +a
-go run ./cmd/bot
+make run
+make run MODE=worker
 ```
 
 При первом запуске бот применяет встроенные миграции. Роль БД должна иметь права на создание таблиц и расширения `pg_trgm` в схеме `public`. Для запуска на хосте адрес PostgreSQL задаётся через `DATABASE_URL`. Для запуска используется long polling. На один токен и одну базу рассчитан один запущенный экземпляр бота. Если при запуске PostgreSQL временно недоступна, бот повторяет попытки с интервалом от 1 до 10 секунд. Когда база становится доступна, бот применяет миграции, восстанавливает очередь и начинает принимать сообщения. Если во время работы теряется соединение, удерживающее блокировку экземпляра, бот останавливает приём сообщений и воркеры. Он повторяет подключение с паузой от 1 до 10 секунд и возобновляет работу после захвата блокировки и восстановления очереди.
@@ -53,16 +54,15 @@ go run ./cmd/bot
 CLI не требует Telegram-токена. Каждый вызов выполняет одну команду и завершается, поэтому файлы обрабатывает отдельный процесс в режиме `worker` или работающий Telegram-бот. Оба режима берут одну блокировку экземпляра, так что на одну базу запускается только один из них.
 
 ```sh
-docker compose up -d --wait postgres
+make db-up build
 set -a; . ./.env; set +a
-go build -o bot ./cmd/bot
-./bot worker &                                 # фоновые обработчики
-./bot cli -user 1 load examples/meeting.txt    # Встреча №1 принята
-./bot cli -user 1 status 1                     # дождитесь completed
-./bot cli -user 1 get 1
-./bot cli -user 1 find "резервное копирование"
-./bot cli -user 1 chat "#1" "Когда релиз?"
-./bot cli -user 1 tui                          # интерактивное меню
+./bin/bot worker &                                 # фоновые обработчики
+./bin/bot cli -user 1 load examples/meeting.txt    # Встреча №1 принята
+./bin/bot cli -user 1 status 1                     # дождитесь completed
+./bin/bot cli -user 1 get 1
+./bin/bot cli -user 1 find "резервное копирование"
+./bin/bot cli -user 1 chat "#1" "Когда релиз?"
+./bin/bot cli -user 1 tui                          # интерактивное меню
 ```
 
 Пользователь CLI задаётся флагом `-user` и регистрируется при первой команде. В базе пользователи CLI хранятся с отрицательным ID, чтобы не пересекаться с ID Telegram. Для совместного доступа они обозначаются как `cli:ID`, пользователи Telegram — как `tg:ID`. Результат команды печатается в stdout. Ошибка печатается в stderr одной строкой, и процесс завершается с кодом 1. Служебные логи в формате JSON тоже пишутся в stderr, их можно скрыть через `2>/dev/null`.
@@ -170,8 +170,8 @@ TLS-сертификаты GigaChat выпущены НУЦ Минцифры, к
 
 ## Деплой
 
-Workflow `.github/workflows/deploy.yml` на каждый pull request и push запускает `gofmt`, `go vet` и все тесты с `-race` на PostgreSQL. После push в `main` и успешных тестов начинается деплой:
-1. Собирается Docker-образ, и через SSH он загружается на сервер командой `docker save | docker load`. Реестр образов не используется.
+Workflow `.github/workflows/deploy.yml` на каждый pull request и push запускает `make fmt-check vet test-integration`: `gofmt`, `go vet` и все тесты с `-race` на PostgreSQL. Цель `test-integration` завершается ошибкой, если `TEST_DATABASE_URL` не задан, поэтому интеграционные тесты в CI не пропускаются молча. После push в `main` и успешных тестов начинается деплой:
+1. Командой `make docker-build` собирается Docker-образ, внутри которого бинарник собирается через `make build`. Через SSH он загружается на сервер командой `docker save | docker load`. Реестр образов не используется.
 2. На сервер в `/opt/smart_transcription` копируются [deploy/compose.yaml](deploy/compose.yaml) и `.env` из секрета.
 3. Выполняется `docker compose up -d`. Compose останавливает старый контейнер с graceful shutdown и запускает новый.
 4. Проверяется, что бот работает и не перезапускался. На сервере остаются три предыдущих образа для отката.
@@ -216,9 +216,8 @@ WORKERS=2
 ## Проверки
 
 ```sh
-go generate ./internal/postgres
-go test ./...
-go test -race ./...
+make test        # go test ./...
+make check       # gofmt, go vet и тесты с -race, как в CI
 ```
 
 Без `TEST_DATABASE_URL` интеграционные тесты PostgreSQL пропускаются. Для первого прогона с Docker Compose создайте отдельную базу:
@@ -230,7 +229,7 @@ docker compose exec -T postgres createdb -U meetings meetings_test
 Запустите полный набор проверок:
 
 ```sh
-TEST_DATABASE_URL='postgres://meetings:meetings@127.0.0.1:5432/meetings_test?sslmode=disable' go test -count=1 -race -v ./...
+TEST_DATABASE_URL='postgres://meetings:meetings@127.0.0.1:5432/meetings_test?sslmode=disable' make test-integration
 ```
 
 Для интеграционных тестов используйте тестовую БД со свободной блокировкой экземпляра. Каждый тест создаёт отдельную схему и удаляет её после завершения. Тест восстановления принудительно разрывает собственное соединение с PostgreSQL и проверяет, как бот заново захватывает блокировку и продолжает обработку. Остальные интеграционные тесты проверяют:
