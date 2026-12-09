@@ -92,14 +92,11 @@ func (p *Pool) process(ctx context.Context, job app.Job) {
 	trace.Log(ctx, "meeting_id", strconv.FormatInt(job.ID, 10))
 	p.status(job.ID, app.Processing)
 	p.log.Info("speech requested", "meeting_id", job.ID)
-	callCtx, cancel := context.WithTimeout(ctx, p.callTimeout)
-	region := trace.StartRegion(callCtx, "speech.transcribe")
-	transcript, err := p.speech.Transcribe(callCtx, job.File)
-	region.End()
-	err = callError(callCtx, err, transcript)
-	cancel()
+	transcript, err := p.call(ctx, job, "speech", "speech.transcribe", func(ctx context.Context) (string, error) {
+		return p.speech.Transcribe(ctx, job.File)
+	})
 	if err != nil {
-		p.externalFailure(ctx, job, "speech", "Не удалось получить транскрипцию", err)
+		p.externalFailure(ctx, job, "Не удалось получить транскрипцию", err)
 		return
 	}
 	if !p.save(ctx, job, app.Transcribed, func(dbCtx context.Context) error {
@@ -108,14 +105,11 @@ func (p *Pool) process(ctx context.Context, job app.Job) {
 		return
 	}
 	p.log.Info("llm summary requested", "meeting_id", job.ID)
-	callCtx, cancel = context.WithTimeout(ctx, p.callTimeout)
-	region = trace.StartRegion(callCtx, "llm.summarize")
-	summary, err := p.llm.Summarize(callCtx, transcript)
-	region.End()
-	err = callError(callCtx, err, summary)
-	cancel()
+	summary, err := p.call(ctx, job, "llm", "llm.summarize", func(ctx context.Context) (string, error) {
+		return p.llm.Summarize(ctx, transcript)
+	})
 	if err != nil {
-		p.externalFailure(ctx, job, "llm", "Не удалось получить выжимку", err)
+		p.externalFailure(ctx, job, "Не удалось получить выжимку", err)
 		return
 	}
 	if !p.save(ctx, job, app.Summarized, func(dbCtx context.Context) error {
@@ -126,6 +120,24 @@ func (p *Pool) process(ctx context.Context, job app.Job) {
 	p.save(ctx, job, app.Completed, func(dbCtx context.Context) error {
 		return p.store.Complete(dbCtx, job.ID, job.ClaimToken)
 	})
+}
+
+// call runs one provider request under the call timeout and logs its outcome with the duration.
+func (p *Pool) call(ctx context.Context, job app.Job, provider, region string, request func(context.Context) (string, error)) (string, error) {
+	callCtx, cancel := context.WithTimeout(ctx, p.callTimeout)
+	defer cancel()
+	started := time.Now()
+	traced := trace.StartRegion(callCtx, region)
+	text, err := request(callCtx)
+	traced.End()
+	err = callError(callCtx, err, text)
+	elapsed := time.Since(started).Milliseconds()
+	if err != nil {
+		p.log.Warn("provider failed", "meeting_id", job.ID, "provider", provider, "error_type", errorType(err), "duration_ms", elapsed)
+		return "", err
+	}
+	p.log.Info("provider completed", "meeting_id", job.ID, "provider", provider, "duration_ms", elapsed)
+	return text, nil
 }
 
 func callError(ctx context.Context, err error, text string) error {
@@ -150,8 +162,7 @@ func (p *Pool) save(ctx context.Context, job app.Job, status app.Status, op func
 	return true
 }
 
-func (p *Pool) externalFailure(ctx context.Context, job app.Job, provider, description string, err error) {
-	p.log.Warn("provider failed", "meeting_id", job.ID, "provider", provider, "error_type", errorType(err))
+func (p *Pool) externalFailure(ctx context.Context, job app.Job, description string, err error) {
 	switch {
 	case errors.Is(err, app.ErrProviderLimit):
 		description += " (" + app.ErrProviderLimit.Error() + ")"

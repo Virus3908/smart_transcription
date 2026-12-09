@@ -3,4 +3,5 @@
 !.env.example
 /bin/
 .DS_Store
+*.out
 /internal/postgres/db/

@@ -2,6 +2,9 @@ package llm
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -124,6 +127,29 @@ func TestGigaChatOAuthFailure(t *testing.T) {
 		if !errors.Is(err, tc.want) {
 			t.Fatalf("status %d: %v", tc.status, err)
 		}
+	}
+}
+
+func TestGigaChatTrustsRussianRootCA(t *testing.T) {
+	block, _ := pem.Decode(russianTrustedRootCA)
+	if block == nil {
+		t.Fatal("embedded certificate is not PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fingerprint = "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31"
+	if sum := sha256.Sum256(cert.Raw); hex.EncodeToString(sum[:]) != fingerprint || !cert.IsCA {
+		t.Fatalf("unexpected embedded certificate %s", cert.Subject)
+	}
+	c, err := NewGigaChat("credential", "GIGACHAT_API_PERS", "GigaChat", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := c.http.Transport.(*http.Transport).TLSClientConfig.RootCAs
+	if _, err := cert.Verify(x509.VerifyOptions{Roots: roots}); err != nil {
+		t.Fatal(err)
 	}
 }
 

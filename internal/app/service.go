@@ -121,7 +121,7 @@ func New(repo Repository, llm LLM, log *slog.Logger, timeout time.Duration) *Ser
 func (s *Service) Register(ctx context.Context, user int64) error {
 	created, err := s.repo.Register(ctx, user)
 	if created && err == nil {
-		s.log.Info("user registered")
+		s.log.Info("user registered", "user_id", user)
 	}
 	return err
 }
@@ -135,9 +135,9 @@ func (s *Service) Upload(ctx context.Context, user, message int64, file File) (i
 		return 0, err
 	}
 	if created {
-		s.log.Info("job created", "meeting_id", id, "status", Created, "bytes", len(file.Data))
+		s.log.Info("job created", "meeting_id", id, "status", Created, "bytes", len(file.Data), "user_id", user)
 	} else {
-		s.log.Info("duplicate upload", "meeting_id", id)
+		s.log.Info("duplicate upload", "meeting_id", id, "user_id", user)
 	}
 	return id, nil
 }
@@ -165,7 +165,7 @@ func (s *Service) Retry(ctx context.Context, user, id int64) error {
 	if err := s.repo.Retry(ctx, user, id); err != nil {
 		return err
 	}
-	s.log.Info("job status updated", "meeting_id", id, "previous_status", Failed, "status", Created, "reason", "retry")
+	s.log.Info("job status updated", "meeting_id", id, "previous_status", Failed, "status", Created, "reason", "retry", "user_id", user)
 	return nil
 }
 
@@ -188,12 +188,14 @@ func (s *Service) Chat(ctx context.Context, user, id int64, question string) (in
 	}
 	callCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	s.log.Info("llm answer requested", "meeting_id", meeting.ID)
+	s.log.Info("llm answer requested", "meeting_id", meeting.ID, "user_id", user)
+	started := time.Now()
 	region := trace.StartRegion(callCtx, "llm.answer")
 	answer, err := s.llm.Answer(callCtx, meeting.Transcript, question)
 	region.End()
+	elapsed := time.Since(started).Milliseconds()
 	if err != nil || callCtx.Err() != nil || !ValidText(answer) {
-		s.log.Warn("llm answer failed", "meeting_id", meeting.ID)
+		s.log.Warn("llm answer failed", "meeting_id", meeting.ID, "user_id", user, "duration_ms", elapsed)
 		if errors.Is(err, ErrProviderLimit) || errors.Is(err, ErrProviderAccess) {
 			return 0, "", err
 		}
@@ -205,6 +207,7 @@ func (s *Service) Chat(ctx context.Context, user, id int64, question string) (in
 		}
 		return 0, "", fmt.Errorf("llm: %w", ErrUnavailable)
 	}
+	s.log.Info("llm answer completed", "meeting_id", meeting.ID, "user_id", user, "duration_ms", elapsed)
 	if err := s.repo.SaveAnswer(ctx, user, meeting.ID, question, answer); err != nil {
 		return 0, "", err
 	}

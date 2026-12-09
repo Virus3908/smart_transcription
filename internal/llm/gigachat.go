@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,11 @@ import (
 	"smart_transcription/internal/providerhttp"
 )
 
+// Корневой сертификат НУЦ Минцифры: им подписаны TLS-сертификаты GigaChat, в системных хранилищах его нет.
+//
+//go:embed russian_trusted_root_ca.pem
+var russianTrustedRootCA []byte
+
 func NewGigaChat(credentials, scope, model, caFile string) (*Client, error) {
 	if strings.TrimSpace(credentials) == "" || strings.ContainsAny(credentials, "\r\n") {
 		return nil, errors.New("укажите GIGACHAT_CREDENTIALS")
@@ -30,23 +36,26 @@ func NewGigaChat(credentials, scope, model, caFile string) (*Client, error) {
 	if strings.TrimSpace(model) == "" {
 		return nil, errors.New("укажите GIGACHAT_MODEL")
 	}
-	client := providerhttp.NewClient()
+	roots, err := x509.SystemCertPool()
+	if err != nil {
+		return nil, err
+	}
+	if !roots.AppendCertsFromPEM(russianTrustedRootCA) {
+		return nil, errors.New("встроенный сертификат НУЦ Минцифры повреждён")
+	}
 	if caFile != "" {
 		pem, err := os.ReadFile(caFile)
 		if err != nil {
 			return nil, errors.New("не удалось прочитать GIGACHAT_CA_FILE")
 		}
-		roots, err := x509.SystemCertPool()
-		if err != nil {
-			return nil, err
-		}
 		if !roots.AppendCertsFromPEM(pem) {
 			return nil, errors.New("в GIGACHAT_CA_FILE отсутствует PEM-сертификат")
 		}
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
-		client.Transport = transport
 	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	client := providerhttp.NewClient()
+	client.Transport = transport
 	tokens := &oauthTokens{
 		endpoint:    "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
 		credentials: strings.TrimSpace(credentials),
@@ -54,7 +63,7 @@ func NewGigaChat(credentials, scope, model, caFile string) (*Client, error) {
 		http:        client,
 		lock:        make(chan struct{}, 1),
 	}
-	return &Client{endpoint: "https://api.giga.chat/v1/chat/completions", model: strings.TrimSpace(model), oauth: tokens, http: client}, nil
+	return &Client{endpoint: "https://gigachat.devices.sberbank.ru/api/v1/chat/completions", model: strings.TrimSpace(model), oauth: tokens, http: client}, nil
 }
 
 type oauthTokens struct {

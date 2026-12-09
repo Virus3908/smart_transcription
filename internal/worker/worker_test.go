@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -121,6 +122,99 @@ func TestFinishLogsOnlyChangedStatus(t *testing.T) {
 				t.Fatalf("changed status was not logged: %s", &logs)
 			}
 		})
+	}
+}
+
+func TestPoolLeavesNoGoroutinesAfterShutdown(t *testing.T) {
+	const size = 8
+	before := runtime.NumGoroutine()
+	store := &fakeStore{requeued: make(chan int64, 2*size)}
+	speech := blockingSpeech{started: make(chan struct{}, 2*size)}
+	pool := New(store, speech, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), size, time.Minute, time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); pool.Run(ctx) }()
+	for range size {
+		select {
+		case <-speech.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("worker did not start")
+		}
+	}
+	for range 100 {
+		pool.Wake()
+	}
+	if running := runtime.NumGoroutine(); running < before+size {
+		t.Fatalf("expected at least %d goroutines while processing, got %d", before+size, running)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker pool did not shut down")
+	}
+	deadline := time.Now().Add(time.Second)
+	for runtime.NumGoroutine() > before {
+		if time.Now().After(deadline) {
+			stacks := make([]byte, 1<<20)
+			stacks = stacks[:runtime.Stack(stacks, true)]
+			t.Fatalf("%d goroutines left after shutdown, started with %d:\n%s", runtime.NumGoroutine(), before, stacks)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+type recordingStore struct {
+	app.JobStore
+	failed chan string
+}
+
+func (recordingStore) SaveTranscript(context.Context, int64, string, string) error { return nil }
+func (recordingStore) SaveSummary(context.Context, int64, string, string) error    { return nil }
+func (recordingStore) Complete(context.Context, int64, string) error               { return nil }
+
+func (s recordingStore) Fail(_ context.Context, _ int64, _, description string) (bool, error) {
+	s.failed <- description
+	return true, nil
+}
+
+type textSpeech struct{}
+
+func (textSpeech) Transcribe(context.Context, app.File) (string, error) { return "текст", nil }
+
+type failingLLM struct{ app.LLM }
+
+func (failingLLM) Summarize(context.Context, string) (string, error) { return "", app.ErrProviderLimit }
+
+type fixedLLM struct{ app.LLM }
+
+func (fixedLLM) Summarize(context.Context, string) (string, error) { return "выжимка", nil }
+
+func TestProviderCallsLogDuration(t *testing.T) {
+	var logs bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+	New(recordingStore{}, textSpeech{}, fixedLLM{}, log, 1, time.Second, time.Second).
+		process(context.Background(), app.Job{ID: 1, ClaimToken: "test"})
+	for _, want := range []string{
+		`msg="provider completed" meeting_id=1 provider=speech duration_ms=`,
+		`msg="provider completed" meeting_id=1 provider=llm duration_ms=`,
+		"status=completed",
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Fatalf("log lacks %q:\n%s", want, &logs)
+		}
+	}
+
+	logs.Reset()
+	store := recordingStore{failed: make(chan string, 1)}
+	New(store, textSpeech{}, failingLLM{}, log, 1, time.Second, time.Second).
+		process(context.Background(), app.Job{ID: 2, ClaimToken: "test"})
+	if want := `msg="provider failed" meeting_id=2 provider=llm error_type=provider_limit duration_ms=`; !strings.Contains(logs.String(), want) {
+		t.Fatalf("log lacks %q:\n%s", want, &logs)
+	}
+	if reason := <-store.failed; !strings.Contains(reason, app.ErrProviderLimit.Error()) {
+		t.Fatalf("unexpected failure %q", reason)
 	}
 }
 
