@@ -66,7 +66,7 @@ func TestMeetingLifecycle(t *testing.T) {
 	workers := worker.New(store, demo.Speech{}, demo.LLM{}, log, 2, time.Second, time.Second)
 	controller := commands.New(service, workers.Wake)
 	const owner, other = 100, 200
-	_, err := controller.Text(ctx, owner, "/start")
+	_, err := controller.Text(ctx, owner, 0, "/start")
 	must(t, err)
 	must(t, service.Register(ctx, other))
 
@@ -131,7 +131,7 @@ func TestMeetingLifecycle(t *testing.T) {
 		fmt.Sprintf("/get %d", id), fmt.Sprintf("/status %d", id), fmt.Sprintf("/retry %d", id),
 		fmt.Sprintf("/chat #%d когда релиз", id),
 	} {
-		if _, err := controller.Text(ctx, other, command); !errors.Is(err, app.ErrNotFound) {
+		if _, err := controller.Text(ctx, other, 0, command); !errors.Is(err, app.ErrNotFound) {
 			t.Fatalf("foreign command %s returned %v", command, err)
 		}
 	}
@@ -150,12 +150,12 @@ func TestMeetingLifecycle(t *testing.T) {
 	if len(listed) != 1 || listed[0].ID != otherID {
 		t.Fatalf("owner isolation in list: %+v", listed)
 	}
-	answer, err := controller.Text(ctx, owner, "/chat когда релиз?")
+	answer, err := controller.Text(ctx, owner, 0, "/chat когда релиз?")
 	must(t, err)
 	if !strings.Contains(answer, "пятницу") {
 		t.Fatalf("unexpected answer %q", answer)
 	}
-	result, err := controller.Text(ctx, owner, fmt.Sprintf("/get %d", id))
+	result, err := controller.Text(ctx, owner, 0, fmt.Sprintf("/get %d", id))
 	must(t, err)
 	if !strings.Contains(result, demo.Transcript) || !strings.Contains(result, "Выжимка") {
 		t.Fatalf("missing transcript or summary: %s", result)

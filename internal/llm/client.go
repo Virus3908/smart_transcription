@@ -9,10 +9,14 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"smart_transcription/internal/app"
 	"smart_transcription/internal/providerhttp"
 )
+
+// Limit the transcript independently of the model's tokenizer.
+const maxTranscriptRunes = 12_000
 
 type Client struct {
 	endpoint, model string
@@ -61,6 +65,9 @@ type message struct {
 }
 
 func (c *Client) Summarize(ctx context.Context, transcript string) (string, error) {
+	if utf8.RuneCountInString(transcript) > maxTranscriptRunes {
+		return "", app.ErrTranscriptTooLong
+	}
 	return c.complete(ctx, []message{
 		{Role: "system", Content: summaryPrompt},
 		{Role: "user", Content: transcript},
@@ -68,6 +75,9 @@ func (c *Client) Summarize(ctx context.Context, transcript string) (string, erro
 }
 
 func (c *Client) Answer(ctx context.Context, transcript, question string) (string, error) {
+	if utf8.RuneCountInString(transcript) > maxTranscriptRunes {
+		return "", app.ErrTranscriptTooLong
+	}
 	contextJSON, err := json.Marshal(struct {
 		Transcript string `json:"transcript"`
 		Question   string `json:"question"`

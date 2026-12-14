@@ -104,7 +104,7 @@ func Parse(text string) (string, string) {
 	return command, arg
 }
 
-func (c *Controller) Text(ctx context.Context, user int64, text string) (string, error) {
+func (c *Controller) Text(ctx context.Context, user, messageID int64, text string) (string, error) {
 	command, arg := Parse(text)
 	if err := c.service.Register(ctx, user); err != nil {
 		return "", err
@@ -204,7 +204,7 @@ func (c *Controller) Text(ctx context.Context, user int64, text string) (string,
 			}
 			arg = question
 		}
-		meeting, answer, err := c.service.Chat(ctx, user, id, arg)
+		meeting, answer, err := c.service.Chat(ctx, user, id, messageID, arg)
 		if err != nil {
 			return "", err
 		}
@@ -375,7 +375,7 @@ func ErrorMessage(err error) string {
 	if errors.Is(err, app.ErrInput) {
 		return err.Error()
 	}
-	for _, known := range []error{app.ErrUnknownReader, app.ErrNotFound, app.ErrNotReady, app.ErrNoContext, app.ErrNotFailed, app.ErrInvalidFile, app.ErrFileFormat, app.ErrUnavailable, app.ErrTimeout, app.ErrCanceled, app.ErrProviderLimit, app.ErrProviderAccess} {
+	for _, known := range []error{app.ErrUnknownReader, app.ErrNotFound, app.ErrNotReady, app.ErrNoContext, app.ErrNotFailed, app.ErrInvalidFile, app.ErrFileFormat, app.ErrUnavailable, app.ErrTimeout, app.ErrCanceled, app.ErrProviderLimit, app.ErrProviderAccess, app.ErrTranscriptTooLong} {
 		if errors.Is(err, known) {
 			return known.Error()
 		}

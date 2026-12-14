@@ -45,9 +45,9 @@ func Run(ctx context.Context, args []string, controller *commands.Controller, ti
 	}
 	result, err := s.execute(ctx, flags.Args())
 	if err != nil {
-		return errors.New(s.message(err))
+		return errors.New(terminalText(s.message(err)))
 	}
-	_, err = fmt.Fprintln(out, result)
+	_, err = fmt.Fprintln(out, terminalText(result))
 	return err
 }
 
@@ -69,7 +69,7 @@ func (s session) execute(ctx context.Context, args []string) (string, error) {
 		if len(args) < 2 || len(args) > 3 {
 			return "", fmt.Errorf("%w: использование export ID [файл]", app.ErrInput)
 		}
-		transcript, err := s.controller.Text(ctx, s.user, "export "+args[1])
+		transcript, err := s.controller.Text(ctx, s.user, 0, "export "+args[1])
 		if err != nil {
 			return "", err
 		}
@@ -82,7 +82,7 @@ func (s session) execute(ctx context.Context, args []string) (string, error) {
 		}
 		return "Транскрипция сохранена в " + path, nil
 	default:
-		return s.controller.Text(ctx, s.user, strings.Join(args, " "))
+		return s.controller.Text(ctx, s.user, 0, strings.Join(args, " "))
 	}
 }
 
@@ -189,14 +189,18 @@ func (s session) menu(ctx context.Context, in io.Reader, out io.Writer) error {
 		if err != nil {
 			result = s.message(err)
 		}
-		fmt.Fprintln(out, strings.Map(func(r rune) rune {
-			if r != '\n' && r != '\t' && unicode.IsControl(r) {
-				return -1
-			}
-			return r
-		}, result))
+		fmt.Fprintln(out, terminalText(result))
 	}
 	return nil
+}
+
+func terminalText(text string) string {
+	return strings.Map(func(r rune) rune {
+		if r != '\n' && r != '\t' && unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, text)
 }
 
 // stopped treats closed input as a normal exit, because shutdown closes stdin.

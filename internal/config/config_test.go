@@ -10,7 +10,7 @@ var variables = []string{
 	"TELEGRAM_BOT_TOKEN", "DATABASE_URL", "SPEECH_PROVIDER", "LLM_PROVIDER", "DEEPGRAM_API_KEY",
 	"OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_API_KEY",
 	"GIGACHAT_CREDENTIALS", "GIGACHAT_SCOPE", "GIGACHAT_MODEL", "GIGACHAT_CA_FILE",
-	"WORKERS", "PROVIDER_TIMEOUT", "DB_TIMEOUT", "REQUEST_TIMEOUT",
+	"WORKERS", "PROVIDER_TIMEOUT", "DB_TIMEOUT", "REQUEST_TIMEOUT", "READINESS_ADDR",
 }
 
 func env(t *testing.T, values map[string]string) {
@@ -27,8 +27,27 @@ func TestDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.SpeechProvider != "mock" || c.LLMProvider != "mock" || c.Workers != 2 ||
-		c.ProviderTimeout != 15*time.Second || c.DBTimeout != 5*time.Second || c.RequestTimeout != 40*time.Second {
+		c.ProviderTimeout != 15*time.Second || c.DBTimeout != 5*time.Second || c.RequestTimeout != 40*time.Second ||
+		c.ReadinessAddr != "" {
 		t.Fatalf("unexpected defaults: %+v", c)
+	}
+}
+
+func TestReadinessAddr(t *testing.T) {
+	const addr = "127.0.0.1:8081"
+	env(t, map[string]string{"READINESS_ADDR": addr})
+	if got := ReadinessAddr(); got != addr {
+		t.Fatalf("probe address = %q, want %q", got, addr)
+	}
+
+	t.Setenv("DATABASE_URL", "postgres://db")
+	t.Setenv("TELEGRAM_BOT_TOKEN", "1:fixture")
+	c, err := Load(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ReadinessAddr != addr {
+		t.Fatalf("server address = %q, want %q", c.ReadinessAddr, addr)
 	}
 }
 

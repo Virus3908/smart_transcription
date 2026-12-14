@@ -21,6 +21,13 @@ services:
       - PROVIDER_TIMEOUT
       - DB_TIMEOUT
       - REQUEST_TIMEOUT
+      - READINESS_ADDR=127.0.0.1:8080
+    healthcheck:
+      test: ["CMD", "/bot", "readiness"]
+      interval: 3s
+      timeout: 3s
+      retries: 3
+      start_period: 120s
     stop_grace_period: 30s
 
   postgres:

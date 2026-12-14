@@ -30,9 +30,9 @@ func (r *repo) LatestCompleted(_ context.Context, user int64) (app.Meeting, erro
 	return r.Get(context.Background(), user, 2)
 }
 
-func (r *repo) SaveAnswer(_ context.Context, _, id int64, question, answer string) error {
+func (r *repo) SaveAnswer(_ context.Context, _, id, _ int64, question, answer string) (int64, string, error) {
 	r.saved = append(r.saved, question+"="+answer)
-	return nil
+	return id, answer, nil
 }
 
 func (r *repo) Search(context.Context, int64, string) ([]app.Meeting, error) { return nil, nil }
@@ -69,7 +69,7 @@ func newRepo() *repo {
 func TestChat(t *testing.T) {
 	ctx := context.Background()
 	r := newRepo()
-	id, answer, err := service(r, llm{answer: "В пятницу"}).Chat(ctx, 1, 0, "когда релиз")
+	id, answer, err := service(r, llm{answer: "В пятницу"}).Chat(ctx, 1, 0, 0, "когда релиз")
 	if err != nil || id != 2 || answer != "В пятницу" {
 		t.Fatalf("chat with latest meeting: %d %q %v", id, answer, err)
 	}
@@ -91,13 +91,14 @@ func TestChat(t *testing.T) {
 		{"foreign", ctx, 2, 2, llm{answer: "x"}, app.ErrNotFound},
 		{"provider limit", ctx, 1, 2, llm{err: app.ErrProviderLimit}, app.ErrProviderLimit},
 		{"provider access", ctx, 1, 2, llm{err: app.ErrProviderAccess}, app.ErrProviderAccess},
+		{"transcript too long", ctx, 1, 2, llm{err: app.ErrTranscriptTooLong}, app.ErrTranscriptTooLong},
 		{"timeout", ctx, 1, 2, llm{block: true}, app.ErrTimeout},
 		{"canceled", canceled, 1, 2, llm{block: true}, context.Canceled},
 		{"provider down", ctx, 1, 2, llm{err: errors.New("connection refused")}, app.ErrUnavailable},
 		{"empty answer", ctx, 1, 2, llm{answer: "  "}, app.ErrUnavailable},
 	} {
 		r := newRepo()
-		if _, _, err := service(r, tc.client).Chat(tc.ctx, tc.user, tc.meeting, "когда релиз"); !errors.Is(err, tc.want) {
+		if _, _, err := service(r, tc.client).Chat(tc.ctx, tc.user, tc.meeting, 0, "когда релиз"); !errors.Is(err, tc.want) {
 			t.Errorf("%s: got %v, want %v", tc.name, err, tc.want)
 		}
 		if len(r.saved) != 0 {
@@ -118,7 +119,7 @@ func TestInputValidation(t *testing.T) {
 		if _, err := s.Find(ctx, 1, query); !errors.Is(err, app.ErrInput) {
 			t.Errorf("find %q: %v", query[:min(len(query), 8)], err)
 		}
-		if _, _, err := s.Chat(ctx, 1, 2, query); !errors.Is(err, app.ErrInput) {
+		if _, _, err := s.Chat(ctx, 1, 2, 0, query); !errors.Is(err, app.ErrInput) {
 			t.Errorf("chat %q: %v", query[:min(len(query), 8)], err)
 		}
 	}

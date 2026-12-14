@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -37,6 +38,8 @@ type apiError struct {
 	retryAfter int
 }
 
+var errTelegramTransport = errors.New("Telegram request failed")
+
 func (e *apiError) Error() string {
 	return fmt.Sprintf("Telegram API error %d", e.code)
 }
@@ -60,7 +63,7 @@ func (c *client) post(ctx context.Context, method, contentType string, body io.R
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return errors.New("Telegram request failed")
+		return errTelegramTransport
 	}
 	defer resp.Body.Close()
 	var envelope struct {
@@ -72,15 +75,25 @@ func (c *client) post(ctx context.Context, method, contentType string, body io.R
 		}
 	}
 	err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&envelope)
-	if resp.StatusCode != http.StatusOK || !envelope.OK {
+	if resp.StatusCode != http.StatusOK {
+		return &apiError{code: resp.StatusCode, retryAfter: envelope.Parameters.RetryAfter}
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return errTelegramTransport
+		}
+		return errors.New("invalid Telegram response")
+	}
+	if !envelope.OK {
 		code := envelope.ErrorCode
 		if code == 0 {
 			code = resp.StatusCode
 		}
 		return &apiError{code: code, retryAfter: envelope.Parameters.RetryAfter}
-	}
-	if err != nil {
-		return errors.New("invalid Telegram response")
 	}
 	if result == nil {
 		return nil

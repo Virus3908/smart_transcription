@@ -44,7 +44,9 @@ func (r *repo) Search(_ context.Context, user int64, query string) ([]app.Meetin
 	return []app.Meeting{{ID: user, Status: app.Completed}}, nil
 }
 
-func (r *repo) SaveAnswer(context.Context, int64, int64, string, string) error { return nil }
+func (r *repo) SaveAnswer(_ context.Context, _, id, _ int64, _, answer string) (int64, string, error) {
+	return id, answer, nil
+}
 
 func (r *repo) List(_ context.Context, user, _ int64) ([]app.Meeting, error) {
 	if user != 7 {
@@ -112,7 +114,7 @@ func TestExtraCommands(t *testing.T) {
 	c := New(app.New(r, demo.LLM{}, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second), func() { woken++ })
 	run := func(user int64, command, want string, wantErr error) {
 		t.Helper()
-		got, err := c.Text(ctx, user, command)
+		got, err := c.Text(ctx, user, 0, command)
 		if !errors.Is(err, wantErr) || !strings.Contains(got, want) {
 			t.Fatalf("%s: got (%q, %v), want substring %q and error %v", command, got, err, want, wantErr)
 		}
@@ -159,7 +161,7 @@ func TestExtraCommands(t *testing.T) {
 		t.Fatal("failed retry woke workers")
 	}
 
-	got, err := c.Text(ctx, 7, "/export 42")
+	got, err := c.Text(ctx, 7, 0, "/export 42")
 	if err != nil || got != demo.Transcript {
 		t.Fatalf("export: %q, %v", got, err)
 	}
@@ -178,6 +180,7 @@ func TestErrorMessage(t *testing.T) {
 		{fmt.Errorf("%w: укажите ID", app.ErrInput), "проверьте аргументы команды: укажите ID"},
 		{fmt.Errorf("query: %w", app.ErrNotFound), app.ErrNotFound.Error()},
 		{fmt.Errorf("llm: %w", app.ErrProviderLimit), app.ErrProviderLimit.Error()},
+		{fmt.Errorf("llm: %w", app.ErrTranscriptTooLong), app.ErrTranscriptTooLong.Error()},
 		{app.ErrFileFormat, app.ErrFileFormat.Error()},
 		{context.DeadlineExceeded, app.ErrTimeout.Error()},
 		{fmt.Errorf("call: %w", context.Canceled), app.ErrCanceled.Error()},
@@ -257,7 +260,7 @@ func TestCommands(t *testing.T) {
 		{"/chat #42 Когда релиз?", 7, "пятницу", nil},
 		{"/other", 7, "Неизвестная команда", nil},
 	} {
-		got, err := c.Text(ctx, tc.user, tc.command)
+		got, err := c.Text(ctx, tc.user, 0, tc.command)
 		if !errors.Is(err, tc.err) || !strings.Contains(got, tc.want) {
 			t.Errorf("%s: got (%q, %v), want substring %q and error %v", tc.command, got, err, tc.want, tc.err)
 		}

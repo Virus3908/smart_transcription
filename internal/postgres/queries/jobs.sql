@@ -11,6 +11,17 @@ UPDATE jobs SET status = 'processing', updated_at = now(), started_at = now(),
     claim_token = sqlc.arg(claim_token)::text
 WHERE meeting_id = sqlc.arg(meeting_id);
 
+-- name: ClaimedJobStatus :one
+SELECT status FROM jobs
+WHERE meeting_id = sqlc.arg(meeting_id)
+    AND (claim_token = sqlc.arg(claim_token)::text OR status = 'completed')
+FOR UPDATE;
+
+-- name: ClaimedTranscript :one
+SELECT m.transcript FROM materials m JOIN jobs j USING (meeting_id)
+WHERE j.meeting_id = sqlc.arg(meeting_id) AND j.claim_token = sqlc.arg(claim_token)::text
+    AND j.status = 'transcribed';
+
 -- name: TransitionJob :execrows
 UPDATE jobs SET status = sqlc.arg(to_status)::text, updated_at = now(), error = NULL,
     claim_token = CASE WHEN sqlc.arg(to_status)::text IN ('created', 'completed') THEN NULL ELSE claim_token END
@@ -29,6 +40,7 @@ UPDATE jobs SET status = 'failed', failed_attempts = failed_attempts + 1, update
     error = sqlc.arg(error)::text, claim_token = NULL
 WHERE meeting_id = sqlc.arg(meeting_id)
     AND claim_token = sqlc.arg(claim_token)::text
+    AND status = sqlc.arg(from_status)::text
     AND status IN ('processing', 'transcribed', 'summarized');
 
 -- name: RequeueJob :one

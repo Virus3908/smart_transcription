@@ -14,6 +14,43 @@ import (
 	"smart_transcription/internal/app"
 )
 
+func TestTranscriptLengthLimit(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer server.Close()
+	client, err := NewOpenAI(server.URL, "model", "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	atLimit := strings.Repeat("я", maxTranscriptRunes)
+	for _, tc := range []struct {
+		name string
+		call func(context.Context, string) (string, error)
+	}{
+		{"summarize", client.Summarize},
+		{"answer", func(ctx context.Context, text string) (string, error) {
+			return client.Answer(ctx, text, "Вопрос?")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := calls.Load()
+			if _, err := tc.call(context.Background(), atLimit+"я"); !errors.Is(err, app.ErrTranscriptTooLong) {
+				t.Fatalf("oversized transcript: got %v, want %v", err, app.ErrTranscriptTooLong)
+			}
+			if calls.Load() != before {
+				t.Fatal("oversized transcript reached the provider")
+			}
+			if result, err := tc.call(context.Background(), atLimit); err != nil || result != "ok" || calls.Load() != before+1 {
+				t.Fatalf("transcript at limit: result %q, err %v, calls %d", result, err, calls.Load()-before)
+			}
+		})
+	}
+}
+
 func TestProviderErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -55,8 +92,12 @@ func TestRetryPolicy(t *testing.T) {
 		retryAfter string
 		want       error
 	}{
-		{"recovered", []int{503, 429, 200}, "", nil},
-		{"exhausted", []int{502, 502, 502}, "", app.ErrUnavailable},
+		{"recovered", []int{429, 429, 200}, "", nil},
+		{"exhausted", []int{429, 429, 429}, "", app.ErrProviderLimit},
+		{"internal server error", []int{500}, "", app.ErrUnavailable},
+		{"bad gateway", []int{502}, "", app.ErrUnavailable},
+		{"service unavailable", []int{503}, "", app.ErrUnavailable},
+		{"gateway timeout", []int{504}, "", app.ErrUnavailable},
 		{"retry later", []int{429}, "30", app.ErrProviderLimit},
 		{"payment", []int{402}, "", app.ErrProviderLimit},
 		{"credentials", []int{401}, "", app.ErrProviderAccess},
@@ -91,7 +132,7 @@ func TestCancelDuringRetry(t *testing.T) {
 	received := make(chan struct{}, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "5")
-		w.WriteHeader(503)
+		w.WriteHeader(http.StatusTooManyRequests)
 		received <- struct{}{}
 	}))
 	defer server.Close()

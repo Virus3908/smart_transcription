@@ -38,8 +38,10 @@ var (
 	ErrUnavailable    = errors.New("сервис временно недоступен")
 	ErrProviderLimit  = errors.New("достигнут лимит запросов или квота внешнего сервиса")
 	ErrProviderAccess = errors.New("внешний сервис отклонил доступ")
-	ErrTimeout        = errors.New("операция не завершилась вовремя")
-	ErrCanceled       = errors.New("операция отменена")
+
+	ErrTranscriptTooLong = errors.New("транскрипция слишком длинная для обработки моделью. Разделите запись или текст на части и загрузите их отдельно")
+	ErrTimeout           = errors.New("операция не завершилась вовремя")
+	ErrCanceled          = errors.New("операция отменена")
 )
 
 type File struct {
@@ -73,28 +75,35 @@ type Metrics struct {
 }
 
 type Repository interface {
-	Delete(context.Context, int64, int64) error
-	SetReader(context.Context, int64, int64, int64, bool) error
-	SaveAnswer(context.Context, int64, int64, string, string) error
-	History(context.Context, int64, int64, int64) ([]Exchange, error)
-	Metrics(context.Context, int64) (Metrics, error)
-	Ping(context.Context) error
-	Register(context.Context, int64) (bool, error)
-	Create(context.Context, int64, int64, File) (id int64, created bool, err error)
-	List(context.Context, int64, int64) ([]Meeting, error)
-	Get(context.Context, int64, int64) (Meeting, error)
-	Status(context.Context, int64, int64) (Meeting, error)
-	Search(context.Context, int64, string) ([]Meeting, error)
-	LatestCompleted(context.Context, int64) (Meeting, error)
-	Retry(context.Context, int64, int64) error
+	Delete(ctx context.Context, ownerID, meetingID int64) error
+	SetReader(ctx context.Context, ownerID, meetingID, readerID int64, grant bool) error
+	// AnswerByMessage returns a zero meeting ID when there is no saved answer.
+	AnswerByMessage(ctx context.Context, userID, messageID int64) (meetingID int64, answer string, err error)
+	SaveAnswer(ctx context.Context, userID, meetingID, messageID int64, question, answer string) (savedMeetingID int64, savedAnswer string, err error)
+	History(ctx context.Context, userID, meetingID, beforeExchangeID int64) ([]Exchange, error)
+	Metrics(ctx context.Context, ownerID int64) (Metrics, error)
+	Ping(ctx context.Context) error
+	Register(ctx context.Context, userID int64) (bool, error)
+	Create(ctx context.Context, ownerID, messageID int64, file File) (id int64, created bool, err error)
+	List(ctx context.Context, userID, beforeMeetingID int64) ([]Meeting, error)
+	Get(ctx context.Context, userID, meetingID int64) (Meeting, error)
+	Status(ctx context.Context, userID, meetingID int64) (Meeting, error)
+	Search(ctx context.Context, userID int64, query string) ([]Meeting, error)
+	LatestCompleted(ctx context.Context, userID int64) (Meeting, error)
+	Retry(ctx context.Context, ownerID, meetingID int64) error
 }
 
 type JobStore interface {
+	Retryable(err error) bool
 	Claim(context.Context) (Job, error)
+	// ClaimedStatus returns an empty status if the job is missing or belongs to a different claim.
+	// Completed jobs have no claim token and are returned as Completed.
+	ClaimedStatus(ctx context.Context, meetingID int64, claimToken string) (Status, error)
+	ClaimedTranscript(ctx context.Context, meetingID int64, claimToken string) (string, error)
 	SaveTranscript(context.Context, int64, string, string) error
 	SaveSummary(context.Context, int64, string, string) error
 	Complete(context.Context, int64, string) error
-	Fail(context.Context, int64, string, string) (changed bool, err error)
+	Fail(ctx context.Context, meetingID int64, claimToken string, from Status, description string) (changed bool, err error)
 	Requeue(context.Context, int64, string) (changed bool, err error)
 }
 
@@ -169,9 +178,15 @@ func (s *Service) Retry(ctx context.Context, user, id int64) error {
 	return nil
 }
 
-func (s *Service) Chat(ctx context.Context, user, id int64, question string) (int64, string, error) {
+func (s *Service) Chat(ctx context.Context, user, id, messageID int64, question string) (int64, string, error) {
 	if !ValidQuery(question) {
 		return 0, "", ErrInput
+	}
+	if messageID > 0 {
+		meetingID, answer, err := s.repo.AnswerByMessage(ctx, user, messageID)
+		if err != nil || meetingID != 0 {
+			return meetingID, answer, err
+		}
 	}
 	var meeting Meeting
 	var err error
@@ -196,7 +211,7 @@ func (s *Service) Chat(ctx context.Context, user, id int64, question string) (in
 	elapsed := time.Since(started).Milliseconds()
 	if err != nil || callCtx.Err() != nil || !ValidText(answer) {
 		s.log.Warn("llm answer failed", "meeting_id", meeting.ID, "user_id", user, "duration_ms", elapsed)
-		if errors.Is(err, ErrProviderLimit) || errors.Is(err, ErrProviderAccess) {
+		if errors.Is(err, ErrProviderLimit) || errors.Is(err, ErrProviderAccess) || errors.Is(err, ErrTranscriptTooLong) {
 			return 0, "", err
 		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
@@ -208,10 +223,7 @@ func (s *Service) Chat(ctx context.Context, user, id int64, question string) (in
 		return 0, "", fmt.Errorf("llm: %w", ErrUnavailable)
 	}
 	s.log.Info("llm answer completed", "meeting_id", meeting.ID, "user_id", user, "duration_ms", elapsed)
-	if err := s.repo.SaveAnswer(ctx, user, meeting.ID, question, answer); err != nil {
-		return 0, "", err
-	}
-	return meeting.ID, answer, nil
+	return s.repo.SaveAnswer(ctx, user, meeting.ID, messageID, question, answer)
 }
 
 func (s *Service) Delete(ctx context.Context, user, id int64) error {

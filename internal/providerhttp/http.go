@@ -77,13 +77,11 @@ func Post(ctx context.Context, client *http.Client, limit int64, request func() 
 		}
 		resp.Body.Close()
 		failure := StatusError(resp.StatusCode)
-		delay := (200 * time.Millisecond) << attempt
-		switch resp.StatusCode {
-		case 429, 500, 502, 503, 504:
-			delay = max(delay, retryAfter(resp.Header.Get("Retry-After")))
-		default:
+		// After a server error the original POST may already have been processed.
+		if resp.StatusCode != http.StatusTooManyRequests {
 			return nil, failure
 		}
+		delay := max((200*time.Millisecond)<<attempt, retryAfter(resp.Header.Get("Retry-After")))
 		if attempt+1 == attempts || delay > 10*time.Second {
 			return nil, failure
 		}

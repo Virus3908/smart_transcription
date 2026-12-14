@@ -32,7 +32,7 @@ func (s *fakeStore) Requeue(_ context.Context, id int64, _ string) (bool, error)
 	return !s.noChange, nil
 }
 
-func (s *fakeStore) Fail(_ context.Context, _ int64, _, description string) (bool, error) {
+func (s *fakeStore) Fail(_ context.Context, _ int64, _ string, _ app.Status, description string) (bool, error) {
 	s.failed <- description
 	return !s.noChange, nil
 }
@@ -112,15 +112,111 @@ func TestFinishLogsOnlyChangedStatus(t *testing.T) {
 			pool := New(store, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)), 1, time.Second, time.Second)
 			job := app.Job{ID: 1, ClaimToken: "test"}
 
-			pool.finish(context.Background(), job, tt.failure)
+			pool.finish(context.Background(), job, app.Processing, tt.failure)
 			if logs.Len() != 0 {
 				t.Fatalf("no-op produced logs: %s", &logs)
 			}
 
 			store.noChange = false
-			pool.finish(context.Background(), job, tt.failure)
+			pool.finish(context.Background(), job, app.Processing, tt.failure)
 			if !strings.Contains(logs.String(), "status="+string(tt.status)) {
 				t.Fatalf("changed status was not logged: %s", &logs)
+			}
+		})
+	}
+}
+
+type storeError string
+
+func (e storeError) Error() string    { return "private details" }
+func (e storeError) SQLState() string { return string(e) }
+
+type finalizationErrorStore struct {
+	app.JobStore
+	err   error
+	calls []time.Time
+}
+
+func (*finalizationErrorStore) Retryable(err error) bool {
+	return err == storeError("40001")
+}
+
+func (s *finalizationErrorStore) Fail(context.Context, int64, string, app.Status, string) (bool, error) {
+	s.calls = append(s.calls, time.Now())
+	return false, s.err
+}
+
+func TestFinishRetriesOnlyTransientErrors(t *testing.T) {
+	for _, tc := range []struct {
+		code      string
+		wantCalls int
+	}{
+		{"23514", 1},
+		{"42501", 1},
+		{"40001", 3},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			t.Parallel()
+			store := &finalizationErrorStore{err: storeError(tc.code)}
+			var logs bytes.Buffer
+			pool := New(store, nil, nil, slog.New(slog.NewTextHandler(&logs, nil)), 1, time.Second, time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			pool.finish(ctx, app.Job{ID: 1, ClaimToken: "test"}, app.Processing, "processing failed")
+			wantPending := 0
+			if tc.wantCalls == maxDBAttempts {
+				wantPending = 1
+			}
+			if len(pool.pending) != wantPending {
+				t.Fatalf("pending recoveries = %d, want %d", len(pool.pending), wantPending)
+			}
+			if len(store.calls) != tc.wantCalls {
+				t.Fatalf("finalization calls = %d, want %d", len(store.calls), tc.wantCalls)
+			}
+			for i := 1; i < len(store.calls); i++ {
+				if got, want := store.calls[i].Sub(store.calls[i-1]), dbRetryDelay<<(i-1); got < want {
+					t.Fatalf("retry delay = %s, want at least %s", got, want)
+				}
+			}
+			if !strings.Contains(logs.String(), "sqlstate="+tc.code) || strings.Contains(logs.String(), "private details") {
+				t.Fatalf("unexpected logs: %s", &logs)
+			}
+		})
+	}
+}
+
+type recoveryErrorStore struct {
+	*finalizationErrorStore
+	status app.Status
+}
+
+func (s recoveryErrorStore) ClaimedStatus(context.Context, int64, string) (app.Status, error) {
+	if s.status == "" {
+		return "", s.err
+	}
+	return s.status, nil
+}
+
+func (s recoveryErrorStore) ClaimedTranscript(context.Context, int64, string) (string, error) {
+	return "", s.err
+}
+
+func TestRecoveryStopsOnPermanentError(t *testing.T) {
+	for _, tc := range []struct {
+		step   string
+		status app.Status
+	}{
+		{"read status", ""},
+		{"finish", app.Processing},
+		{"read transcript", app.Transcribed},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			store := recoveryErrorStore{&finalizationErrorStore{err: storeError("42501")}, tc.status}
+			log := slog.New(slog.NewTextHandler(io.Discard, nil))
+			pool := New(store, nil, nil, log, 1, time.Second, time.Second)
+			pool.recoverJob(context.Background(), recovery{id: 1, token: "test", from: app.Processing, failure: "failed"})
+			if len(pool.pending) != 0 {
+				t.Fatal("permanent failure scheduled another recovery")
 			}
 		})
 	}
@@ -175,7 +271,7 @@ func (recordingStore) SaveTranscript(context.Context, int64, string, string) err
 func (recordingStore) SaveSummary(context.Context, int64, string, string) error    { return nil }
 func (recordingStore) Complete(context.Context, int64, string) error               { return nil }
 
-func (s recordingStore) Fail(_ context.Context, _ int64, _, description string) (bool, error) {
+func (s recordingStore) Fail(_ context.Context, _ int64, _ string, _ app.Status, description string) (bool, error) {
 	s.failed <- description
 	return true, nil
 }
@@ -218,6 +314,21 @@ func TestProviderCallsLogDuration(t *testing.T) {
 	}
 	if reason := <-store.failed; !strings.Contains(reason, app.ErrProviderLimit.Error()) {
 		t.Fatalf("unexpected failure %q", reason)
+	}
+}
+
+func TestTranscriptLengthFailureIsSaved(t *testing.T) {
+	store := recordingStore{failed: make(chan string, 1)}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	pool := New(store, nil, nil, log, 1, time.Second, time.Second)
+	pool.externalFailure(context.Background(), app.Job{ID: 1, ClaimToken: "test"}, app.Transcribed, "Не удалось получить выжимку", app.ErrTranscriptTooLong)
+	select {
+	case reason := <-store.failed:
+		if reason != app.ErrTranscriptTooLong.Error() {
+			t.Fatalf("unexpected failure %q", reason)
+		}
+	default:
+		t.Fatal("failure reason was not saved")
 	}
 }
 

@@ -18,9 +18,10 @@ import (
 
 type repo struct {
 	app.Repository
-	created app.File
-	owner   int64
-	getErr  error
+	created    app.File
+	owner      int64
+	getErr     error
+	transcript string
 }
 
 func (r *repo) Register(context.Context, int64) (bool, error) { return false, nil }
@@ -37,7 +38,7 @@ func (r *repo) Get(_ context.Context, user, id int64) (app.Meeting, error) {
 	if user != -3 || id != 42 {
 		return app.Meeting{}, app.ErrNotFound
 	}
-	return app.Meeting{ID: id, Status: app.Completed, Transcript: demo.Transcript}, nil
+	return app.Meeting{ID: id, Status: app.Completed, Transcript: r.transcript}, nil
 }
 
 func (r *repo) List(context.Context, int64, int64) ([]app.Meeting, error) {
@@ -46,7 +47,7 @@ func (r *repo) List(context.Context, int64, int64) ([]app.Meeting, error) {
 
 func setup(t *testing.T) (*repo, func(args ...string) (string, error), *strings.Builder) {
 	t.Helper()
-	r := &repo{}
+	r := &repo{transcript: demo.Transcript}
 	var logs strings.Builder
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 	controller := commands.New(app.New(r, demo.LLM{}, log, time.Second), func() {})
@@ -131,8 +132,26 @@ func TestExportAndErrors(t *testing.T) {
 	}
 }
 
+func TestCommandOutputFiltersControlCharacters(t *testing.T) {
+	r, run, _ := setup(t)
+	r.transcript = "Первая\x1b строка\r\n\tВторая\x07 строка\u009b"
+	want := "Первая строка\n\tВторая строка"
+	out, err := run("-user", "3", "get", "42")
+	if err != nil || !strings.Contains(out, want) || strings.ContainsAny(out, "\x1b\r\x07\u009b") {
+		t.Fatalf("get: %q, %v", out, err)
+	}
+
+	path := filepath.Join(t.TempDir(), "meeting.txt")
+	if _, err := run("-user", "3", "export", "42", path); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != r.transcript {
+		t.Fatalf("exported %q, %v", data, err)
+	}
+}
+
 func TestMenu(t *testing.T) {
-	r := &repo{}
+	r := &repo{transcript: demo.Transcript}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	controller := commands.New(app.New(r, demo.LLM{}, log, time.Second), func() {})
 	var out strings.Builder

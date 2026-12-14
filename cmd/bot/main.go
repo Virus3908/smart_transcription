@@ -23,6 +23,7 @@ import (
 	"smart_transcription/internal/commands"
 	"smart_transcription/internal/config"
 	"smart_transcription/internal/demo"
+	"smart_transcription/internal/health"
 	"smart_transcription/internal/llm"
 	"smart_transcription/internal/postgres"
 	"smart_transcription/internal/speech"
@@ -49,10 +50,11 @@ func main() {
 	}
 	err := run(ctx, log, mode)
 	switch {
-	case mode == "cli" && err != nil:
-		fmt.Fprintln(os.Stderr, "Ошибка: "+err.Error())
-		os.Exit(1)
-	case mode == "cli":
+	case mode == "cli" || mode == "readiness" || mode == "liveness":
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Ошибка: "+err.Error())
+			os.Exit(1)
+		}
 	case err != nil:
 		log.Error("bot stopped", "error", err.Error())
 		os.Exit(1)
@@ -62,8 +64,19 @@ func main() {
 }
 
 func run(ctx context.Context, log *slog.Logger, mode string) error {
+	if mode == "readiness" || mode == "liveness" {
+		addr := config.ReadinessAddr()
+		if addr == "" {
+			return errors.New("укажите READINESS_ADDR")
+		}
+		path := health.ReadinessPath
+		if mode == "liveness" {
+			path = health.LivenessPath
+		}
+		return health.Check(addr, path)
+	}
 	if mode != "telegram" && mode != "worker" && mode != "cli" {
-		return errors.New("режимы запуска: telegram, worker, cli")
+		return errors.New("режимы запуска: telegram, worker, cli, readiness, liveness")
 	}
 	cfg, err := config.Load(mode == "telegram")
 	if err != nil {
@@ -113,6 +126,13 @@ func run(ctx context.Context, log *slog.Logger, mode string) error {
 	poll := func(ctx context.Context) error { <-ctx.Done(); return nil }
 	if mode == "telegram" {
 		bot := telegram.New(cfg.Token, controller, log, cfg.RequestTimeout)
+		if cfg.ReadinessAddr != "" {
+			closeHealth, err := health.Start(ctx, cfg.ReadinessAddr, log, bot.PollingReady, dbpool.Ping)
+			if err != nil {
+				return err
+			}
+			defer closeHealth()
+		}
 		poll = func(ctx context.Context) error {
 			bot.SetMenu(ctx)
 			return bot.Run(ctx)

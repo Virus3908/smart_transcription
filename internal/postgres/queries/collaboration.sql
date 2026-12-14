@@ -11,13 +11,22 @@ ON CONFLICT DO NOTHING;
 -- name: RemoveReader :exec
 DELETE FROM meeting_readers WHERE meeting_id = sqlc.arg(meeting_id) AND reader_id = sqlc.arg(reader_id);
 
--- name: SaveAnswer :execrows
-INSERT INTO questions (meeting_id, author_id, question, answer)
-SELECT m.id, sqlc.arg(user_id), sqlc.arg(question)::text, sqlc.arg(answer)::text
+-- name: SaveAnswer :one
+INSERT INTO questions (meeting_id, author_id, message_id, question, answer)
+SELECT m.id, sqlc.arg(user_id), NULLIF(sqlc.arg(message_id)::bigint, 0), sqlc.arg(question)::text, sqlc.arg(answer)::text
 FROM meetings m
 WHERE m.id = sqlc.arg(meeting_id)
     AND (m.owner_id = sqlc.arg(user_id) OR EXISTS (
-        SELECT 1 FROM meeting_readers r WHERE r.meeting_id = m.id AND r.reader_id = sqlc.arg(user_id)));
+        SELECT 1 FROM meeting_readers r WHERE r.meeting_id = m.id AND r.reader_id = sqlc.arg(user_id)))
+ON CONFLICT (author_id, message_id) DO NOTHING
+RETURNING meeting_id, answer;
+
+-- name: AnswerByMessage :one
+SELECT q.meeting_id, q.answer, (m.owner_id = q.author_id OR EXISTS (
+    SELECT 1 FROM meeting_readers r WHERE r.meeting_id = m.id AND r.reader_id = q.author_id
+)) AS has_access
+FROM questions q JOIN meetings m ON m.id = q.meeting_id
+WHERE q.author_id = sqlc.arg(user_id) AND q.message_id = sqlc.arg(message_id)::bigint;
 
 -- name: History :many
 -- A left join distinguishes an accessible empty history from an inaccessible meeting.

@@ -2,6 +2,9 @@ package postgres
 
 import (
 	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
 
 	"smart_transcription/internal/app"
 	"smart_transcription/internal/postgres/db"
@@ -34,12 +37,35 @@ func (s *Store) SetReader(ctx context.Context, owner, id, reader int64, grant bo
 	})
 }
 
-func (s *Store) SaveAnswer(ctx context.Context, user, id int64, question, answer string) error {
-	rows, err := s.q.SaveAnswer(ctx, db.SaveAnswerParams{UserID: user, MeetingID: id, Question: question, Answer: answer})
-	if err == nil && rows == 0 {
-		return app.ErrNotFound
+func (s *Store) AnswerByMessage(ctx context.Context, user, message int64) (int64, string, error) {
+	row, err := s.q.AnswerByMessage(ctx, db.AnswerByMessageParams{UserID: user, MessageID: message})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, "", nil
 	}
-	return err
+	if err != nil {
+		return 0, "", err
+	}
+	if !row.HasAccess.Bool {
+		return 0, "", app.ErrNotFound
+	}
+	return row.MeetingID, row.Answer, nil
+}
+
+func (s *Store) SaveAnswer(ctx context.Context, user, id, message int64, question, answer string) (int64, string, error) {
+	row, err := s.q.SaveAnswer(ctx, db.SaveAnswerParams{
+		UserID: user, MeetingID: id, MessageID: message, Question: question, Answer: answer,
+	})
+	if errors.Is(err, pgx.ErrNoRows) && message > 0 {
+		// In case another request inserted this message, return its persisted answer.
+		meetingID, saved, lookupErr := s.AnswerByMessage(ctx, user, message)
+		if lookupErr != nil || meetingID != 0 {
+			return meetingID, saved, lookupErr
+		}
+	}
+	if err != nil {
+		return 0, "", notFound(err)
+	}
+	return row.MeetingID, row.Answer, nil
 }
 
 func (s *Store) History(ctx context.Context, user, id, before int64) ([]app.Exchange, error) {

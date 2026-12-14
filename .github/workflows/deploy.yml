@@ -86,22 +86,23 @@ jobs:
           scp deploy/compose.yaml "server:$DEPLOY_DIR/compose.yaml"
           printf '%s\n' "$ENV_FILE" | ssh server "umask 077 && cat > $DEPLOY_DIR/.env"
 
-      - name: Start
+      - name: Start and check bot readiness
         run: |
-          ssh server "set -e
-            cd $DEPLOY_DIR
-            docker tag $IMAGE:$GITHUB_SHA $IMAGE:latest
-            docker compose up -d --remove-orphans"
-
-      - name: Check bot
-        run: |
-          sleep 15
-          ssh server "set -e
-            cd $DEPLOY_DIR
-            state=\$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' \$(docker compose ps -aq bot))
+          ssh server bash -s -- "$DEPLOY_DIR" "$IMAGE" "$GITHUB_SHA" <<'REMOTE'
+          set -e
+          cd "$1"
+          docker tag "$2:$3" "$2:latest"
+          if ! docker compose up -d --remove-orphans --wait --wait-timeout 120; then
+            docker compose ps -a
             docker compose logs --tail 20 bot
-            echo \"bot: \$state\"
-            [ \"\$state\" = 'running 0' ]"
+            exit 1
+          fi
+          docker compose logs --tail 20 bot
+          container="$(docker compose ps -aq bot)"
+          state="$(docker inspect -f '{{.State.Status}} {{.State.Health.Status}} {{.RestartCount}}' "$container")"
+          echo "bot: $state"
+          [ "$state" = 'running healthy 0' ]
+          REMOTE
 
       - name: Remove old images
         run: |

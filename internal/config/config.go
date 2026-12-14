@@ -10,6 +10,7 @@ import (
 
 type Config struct {
 	Token, DatabaseURL                                string
+	ReadinessAddr                                     string
 	SpeechProvider, LLMProvider                       string
 	OpenAIBaseURL, OpenAIModel, OpenAIKey             string
 	GigaCredentials, GigaScope, GigaModel, GigaCAFile string
@@ -24,6 +25,7 @@ func Load(telegram bool) (Config, error) {
 	c := Config{
 		Token: os.Getenv("TELEGRAM_BOT_TOKEN"), DatabaseURL: os.Getenv("DATABASE_URL"),
 		SpeechProvider: value("SPEECH_PROVIDER", "mock"), LLMProvider: value("LLM_PROVIDER", "mock"),
+		ReadinessAddr: ReadinessAddr(),
 	}
 	switch c.LLMProvider {
 	case "openai":
@@ -65,6 +67,11 @@ func Load(telegram bool) (Config, error) {
 		*setting.target = duration
 	}
 	return c, nil
+}
+
+// ReadinessAddr also lets the health probe read its address independently.
+func ReadinessAddr() string {
+	return os.Getenv("READINESS_ADDR")
 }
 
 func value(name, fallback string) string {

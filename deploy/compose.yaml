@@ -15,7 +15,15 @@ services:
         condition: service_healthy
     env_file: .env
     environment:
-      DATABASE_URL: postgres://meetings:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/meetings?sslmode=disable
+      DATABASE_URL: postgres://meetings@postgres:5432/meetings?sslmode=disable
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      READINESS_ADDR: "127.0.0.1:8080"
+    healthcheck:
+      test: ["CMD", "/bot", "readiness"]
+      interval: 3s
+      timeout: 3s
+      retries: 3
+      start_period: 120s
     stop_grace_period: 30s
     logging: *logging
 

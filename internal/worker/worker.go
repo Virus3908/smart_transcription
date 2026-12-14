@@ -16,7 +16,8 @@ import (
 const (
 	initialPollInterval = 500 * time.Millisecond
 	maxPollInterval     = 5 * time.Second
-	finalizeRetryDelay  = 500 * time.Millisecond
+	dbRetryDelay        = 500 * time.Millisecond
+	maxDBAttempts       = 3
 )
 
 type Pool struct {
@@ -28,6 +29,8 @@ type Pool struct {
 	callTimeout time.Duration
 	dbTimeout   time.Duration
 	wake        chan struct{}
+	recoveryMu  sync.Mutex
+	pending     []recovery
 }
 
 func New(store app.JobStore, speech app.Speech, llm app.LLM, log *slog.Logger, size int, callTimeout, dbTimeout time.Duration) *Pool {
@@ -52,22 +55,32 @@ func (p *Pool) Run(ctx context.Context) {
 		}()
 	}
 	wg.Wait()
+	// The next lock session restores outstanding claims from PostgreSQL.
+	p.pending = nil
 }
 
 func (p *Pool) runWorker(ctx context.Context) {
 	pollInterval := initialPollInterval
 	for ctx.Err() == nil {
+		// Alternate recovery with normal claims, even under continuous load.
+		if item, ok := p.nextRecovery(); ok {
+			p.recoverJob(ctx, item)
+			pollInterval = initialPollInterval
+			if ctx.Err() != nil {
+				return
+			}
+		}
 		dbCtx, cancel := context.WithTimeout(ctx, p.dbTimeout)
 		job, err := p.store.Claim(dbCtx)
 		cancel()
 		switch {
 		case err != nil:
 			if ctx.Err() == nil {
-				p.log.Error("job claim failed", "error_type", errorType(err))
+				p.logDBError("job claim failed", err)
 			}
 			// A connection failure at COMMIT can leave the outcome unknown.
 			if job.ClaimToken != "" {
-				p.finish(ctx, job, "")
+				p.finish(ctx, job, app.Processing, "")
 			}
 		case job.ID != 0:
 			pollInterval = initialPollInterval
@@ -97,28 +110,36 @@ func (p *Pool) process(ctx context.Context, job app.Job) {
 		return p.speech.Transcribe(ctx, job.File)
 	})
 	if err != nil {
-		p.externalFailure(ctx, job, "Не удалось получить транскрипцию", err)
+		p.externalFailure(ctx, job, app.Processing, "Не удалось получить транскрипцию", err)
 		return
 	}
-	if !p.save(ctx, job, app.Transcribed, func(dbCtx context.Context) error {
+	if !p.save(ctx, job, app.Processing, app.Transcribed, func(dbCtx context.Context) error {
 		return p.store.SaveTranscript(dbCtx, job.ID, job.ClaimToken, transcript)
 	}) {
 		return
 	}
+	p.summarize(ctx, job, transcript)
+}
+
+func (p *Pool) summarize(ctx context.Context, job app.Job, transcript string) {
 	p.log.Info("llm summary requested", "meeting_id", job.ID)
 	summary, err := p.call(ctx, job, "llm", "llm.summarize", func(ctx context.Context) (string, error) {
 		return p.llm.Summarize(ctx, transcript)
 	})
 	if err != nil {
-		p.externalFailure(ctx, job, "Не удалось получить выжимку", err)
+		p.externalFailure(ctx, job, app.Transcribed, "Не удалось получить выжимку", err)
 		return
 	}
-	if !p.save(ctx, job, app.Summarized, func(dbCtx context.Context) error {
+	if !p.save(ctx, job, app.Transcribed, app.Summarized, func(dbCtx context.Context) error {
 		return p.store.SaveSummary(dbCtx, job.ID, job.ClaimToken, summary)
 	}) {
 		return
 	}
-	p.save(ctx, job, app.Completed, func(dbCtx context.Context) error {
+	p.complete(ctx, job)
+}
+
+func (p *Pool) complete(ctx context.Context, job app.Job) {
+	p.save(ctx, job, app.Summarized, app.Completed, func(dbCtx context.Context) error {
 		return p.store.Complete(dbCtx, job.ID, job.ClaimToken)
 	})
 }
@@ -160,20 +181,68 @@ func callError(ctx context.Context, err error, text string) error {
 	return err
 }
 
-func (p *Pool) save(ctx context.Context, job app.Job, status app.Status, op func(context.Context) error) bool {
-	dbCtx, cancel := context.WithTimeout(ctx, p.dbTimeout)
-	defer cancel()
-	if err := op(dbCtx); err != nil {
-		p.log.Error("job save failed", "meeting_id", job.ID, "target_status", status, "error_type", errorType(err))
-		p.finish(ctx, job, "Не удалось сохранить результат обработки")
-		return false
+func (p *Pool) save(ctx context.Context, job app.Job, from, to app.Status, op func(context.Context) error) bool {
+	for attempt := 1; ctx.Err() == nil; attempt++ {
+		dbCtx, cancel := context.WithTimeout(ctx, p.dbTimeout)
+		err := op(dbCtx)
+		cancel()
+		if err == nil {
+			p.status(job.ID, to)
+			return true
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		p.logDBError("job save failed", err, "meeting_id", job.ID, "target_status", to, "attempt", attempt)
+		canRetry := attempt < maxDBAttempts && p.store.Retryable(err)
+		saved, retry := p.reconcileSave(ctx, job, from, to, canRetry)
+		if !retry {
+			return saved
+		}
+		waitDBRetry(ctx, attempt)
 	}
-	p.status(job.ID, status)
-	return true
+	p.finish(ctx, job, from, "")
+	return false
 }
 
-func (p *Pool) externalFailure(ctx context.Context, job app.Job, description string, err error) {
+// A lost commit reply can mean the job has already advanced.
+func (p *Pool) reconcileSave(ctx context.Context, job app.Job, from, to app.Status, canRetry bool) (saved, retry bool) {
+	const failure = "Не удалось сохранить результат обработки"
+	actual, err := p.claimedStatus(ctx, job)
 	switch {
+	case ctx.Err() != nil:
+		p.finish(ctx, job, from, "")
+	case err != nil:
+		if canRetry && p.store.Retryable(err) {
+			return false, true
+		}
+		p.deferIfTransient(job, from, failure, err)
+	case actual == to:
+		p.status(job.ID, to)
+		return true, false
+	case actual == from:
+		if canRetry {
+			return false, true
+		}
+		p.finish(ctx, job, from, failure)
+	}
+	return false, false
+}
+
+func (p *Pool) claimedStatus(ctx context.Context, job app.Job) (app.Status, error) {
+	dbCtx, cancel := context.WithTimeout(ctx, p.dbTimeout)
+	defer cancel()
+	status, err := p.store.ClaimedStatus(dbCtx, job.ID, job.ClaimToken)
+	if err != nil {
+		p.logDBError("job status check failed", err, "meeting_id", job.ID)
+	}
+	return status, err
+}
+
+func (p *Pool) externalFailure(ctx context.Context, job app.Job, from app.Status, description string, err error) {
+	switch {
+	case errors.Is(err, app.ErrTranscriptTooLong):
+		description = app.ErrTranscriptTooLong.Error()
 	case errors.Is(err, app.ErrProviderLimit):
 		description += " (" + app.ErrProviderLimit.Error() + ")"
 	case errors.Is(err, app.ErrProviderAccess):
@@ -181,51 +250,71 @@ func (p *Pool) externalFailure(ctx context.Context, job app.Job, description str
 	case errors.Is(err, context.DeadlineExceeded):
 		description += " (таймаут)"
 	}
-	p.finish(ctx, job, description)
+	p.finish(ctx, job, from, description)
 }
 
-func (p *Pool) finish(ctx context.Context, job app.Job, failure string) {
-	for {
+// finish retries transient errors within a bounded budget.
+func (p *Pool) finish(ctx context.Context, job app.Job, from app.Status, failure string) {
+	for attempt := 1; attempt <= maxDBAttempts; attempt++ {
 		shutdown := ctx.Err() != nil
-		if shutdown {
-			failure = ""
-		}
 		base := ctx
 		if shutdown {
 			base = context.WithoutCancel(ctx)
+			failure = ""
 		}
 		dbCtx, cancel := context.WithTimeout(base, p.dbTimeout)
-		var status app.Status
+		status := app.Failed
 		var changed bool
 		var err error
 		if failure == "" {
 			status = app.Created
 			changed, err = p.store.Requeue(dbCtx, job.ID, job.ClaimToken)
 		} else {
-			status = app.Failed
-			changed, err = p.store.Fail(dbCtx, job.ID, job.ClaimToken, failure)
+			changed, err = p.store.Fail(dbCtx, job.ID, job.ClaimToken, from, failure)
 		}
 		cancel()
-		if err == nil {
-			if changed {
-				p.status(job.ID, status)
-				if status == app.Created && !shutdown {
-					p.Wake()
-				}
+		if err == nil && !changed {
+			// A late commit may have advanced the job before Fail ran.
+			if failure != "" {
+				p.deferRecovery(job, from, failure)
 			}
 			return
 		}
-		p.log.Error("job finalization failed", "meeting_id", job.ID, "error_type", errorType(err))
-		if shutdown {
+		if err == nil {
+			p.status(job.ID, status)
+			if status == app.Created && !shutdown {
+				p.Wake()
+			}
 			return
 		}
-		timer := time.NewTimer(finalizeRetryDelay)
-		select {
-		case <-ctx.Done():
-		case <-timer.C:
+		p.logDBError("job finalization failed", err, "meeting_id", job.ID, "target_status", status, "attempt", attempt)
+		if shutdown || !p.store.Retryable(err) {
+			return
 		}
-		timer.Stop()
+		if attempt == maxDBAttempts {
+			p.deferRecovery(job, from, failure)
+			return
+		}
+		waitDBRetry(ctx, attempt)
 	}
+}
+
+func waitDBRetry(ctx context.Context, attempt int) {
+	timer := time.NewTimer(dbRetryDelay << (attempt - 1))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+func (p *Pool) logDBError(message string, err error, attrs ...any) {
+	attrs = append(attrs, "error_type", errorType(err), "retryable", p.store.Retryable(err))
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) {
+		attrs = append(attrs, "sqlstate", state.SQLState())
+	}
+	p.log.Error(message, attrs...)
 }
 
 func (p *Pool) status(id int64, status app.Status) {
@@ -242,6 +331,8 @@ func errorType(err error) string {
 		return "provider_limit"
 	case errors.Is(err, app.ErrProviderAccess):
 		return "provider_access"
+	case errors.Is(err, app.ErrTranscriptTooLong):
+		return "transcript_too_long"
 	default:
 		return "operation_failed"
 	}

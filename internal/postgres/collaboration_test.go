@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"smart_transcription/internal/app"
+	"smart_transcription/internal/commands"
 	"smart_transcription/internal/postgres"
 )
 
@@ -69,10 +72,13 @@ func TestSharingHistoryAndDelete(t *testing.T) {
 	}
 	_, err = store.History(ctx, stranger, id, 0)
 	expect("stranger history", err, app.ErrNotFound)
-	expect("stranger answer", store.SaveAnswer(ctx, stranger, id, "q", "a"), app.ErrNotFound)
-	must(t, store.SaveAnswer(ctx, reader, id, "вопрос читателя", "ответ"))
+	_, _, err = store.SaveAnswer(ctx, stranger, id, 0, "q", "a")
+	expect("stranger answer", err, app.ErrNotFound)
+	_, _, err = store.SaveAnswer(ctx, reader, id, 0, "вопрос читателя", "ответ")
+	must(t, err)
 	for i := range app.HistoryPageSize + 2 {
-		must(t, store.SaveAnswer(ctx, owner, id, fmt.Sprintf("вопрос %d", i), "ответ"))
+		_, _, err := store.SaveAnswer(ctx, owner, id, 0, fmt.Sprintf("вопрос %d", i), "ответ")
+		must(t, err)
 	}
 	page, err := store.History(ctx, owner, id, 0)
 	must(t, err)
@@ -111,6 +117,71 @@ func TestSharingHistoryAndDelete(t *testing.T) {
 		id).Scan(&left))
 	if left != 0 {
 		t.Fatalf("delete left %d related rows", left)
+	}
+}
+
+type countingChatLLM struct {
+	app.LLM
+	calls int
+}
+
+func (l *countingChatLLM) Answer(_ context.Context, transcript, _ string) (string, error) {
+	l.calls++
+	return transcript, nil
+}
+
+func TestTelegramChatReplayUsesSavedAnswer(t *testing.T) {
+	store, pool := setup(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const owner, reader, messageID = 100, 200, 17
+	_, err := store.Register(ctx, owner)
+	must(t, err)
+	_, err = store.Register(ctx, reader)
+	must(t, err)
+	first := complete(t, ctx, store, owner, 1, "first.txt", "Первый ответ", "Выжимка")
+	must(t, store.SetReader(ctx, owner, first, reader, true))
+	llm := &countingChatLLM{}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	newController := func(store *postgres.Store) *commands.Controller {
+		return commands.New(app.New(store, llm, log, time.Second), func() {})
+	}
+
+	asked, err := newController(store).Text(ctx, reader, messageID, "/chat вопрос")
+	must(t, err)
+	if !strings.Contains(asked, "Первый ответ") || llm.calls != 1 {
+		t.Fatalf("first reply = %q, LLM calls = %d", asked, llm.calls)
+	}
+	latest := complete(t, ctx, store, owner, 2, "second.txt", "Другой ответ", "Выжимка")
+	must(t, store.SetReader(ctx, owner, latest, reader, true))
+
+	restarted := newController(postgres.New(pool))
+	replayed, err := restarted.Text(ctx, reader, messageID, "/chat вопрос")
+	must(t, err)
+	if replayed != asked || llm.calls != 1 {
+		t.Fatalf("replayed reply = %q, want %q; LLM calls = %d", replayed, asked, llm.calls)
+	}
+	meeting, answer, err := store.SaveAnswer(ctx, reader, latest, messageID, "вопрос", "дубликат")
+	must(t, err)
+	if meeting != first || answer != "Первый ответ" {
+		t.Fatalf("duplicate insert returned %d %q", meeting, answer)
+	}
+	history, err := store.History(ctx, reader, first, 0)
+	must(t, err)
+	otherHistory, err := store.History(ctx, reader, latest, 0)
+	must(t, err)
+	if len(history) != 1 || len(otherHistory) != 0 {
+		t.Fatalf("unexpected histories after replay: %+v, %+v", history, otherHistory)
+	}
+
+	other, err := restarted.Text(ctx, owner, messageID, "/chat вопрос")
+	must(t, err)
+	if !strings.Contains(other, "Другой ответ") || llm.calls != 2 {
+		t.Fatalf("reply to another author = %q, LLM calls = %d", other, llm.calls)
+	}
+	must(t, store.SetReader(ctx, owner, first, reader, false))
+	if _, err := restarted.Text(ctx, reader, messageID, "/chat вопрос"); !errors.Is(err, app.ErrNotFound) || llm.calls != 2 {
+		t.Fatalf("reply after access revoked: err = %v, LLM calls = %d", err, llm.calls)
 	}
 }
 

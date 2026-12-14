@@ -28,12 +28,14 @@ type queuedUpdate struct {
 
 // The polling loop owns the pending updates, active chats, and offset.
 type pollQueue struct {
-	offset    int64
-	pending   []*queuedUpdate
-	known     map[int64]bool
-	active    map[int64]bool
-	completed chan *queuedUpdate
-	workers   sync.WaitGroup
+	offset     int64
+	nextPoll   time.Time
+	retryAfter time.Time
+	pending    []*queuedUpdate
+	known      map[int64]bool
+	active     map[int64]bool
+	completed  chan *queuedUpdate
+	workers    sync.WaitGroup
 }
 
 func (b *Bot) Run(ctx context.Context) error {
@@ -44,38 +46,26 @@ func (b *Bot) Run(ctx context.Context) error {
 		completed: make(chan *queuedUpdate, parallelChats),
 	}
 	defer func() {
+		b.pollingReady.Store(false)
 		cancel()
 		queue.workers.Wait()
 	}()
 
 	results := make(chan pollResult, 1)
 	var polling <-chan pollResult
-	var nextPoll, retryAfter time.Time
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 
 	for ctx.Err() == nil {
-		for len(queue.completed) > 0 {
-			queue.finish(<-queue.completed)
-		}
-		if queue.advanceOffset() {
-			nextPoll = time.Time{}
-		}
+		queue.advanceOffset()
 		queue.start(ctx, b)
 
 		var pollReady <-chan time.Time
 		if polling == nil && len(queue.pending) < pollBatchSize {
-			delay := max(time.Until(nextPoll), time.Until(retryAfter))
-			if delay > 0 {
-				timer.Reset(delay)
-				pollReady = timer.C
-			} else {
+			pollReady = queue.pollDelay(timer)
+			if pollReady == nil {
 				polling = results
-				queue.workers.Add(1)
-				go func(offset int64) {
-					defer queue.workers.Done()
-					results <- b.poll(ctx, offset)
-				}(queue.offset)
+				queue.startPoll(ctx, b, results)
 			}
 		}
 
@@ -90,29 +80,60 @@ func (b *Bot) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if result.err != nil {
-				delay := 2 * time.Second
-				var apiErr *apiError
-				if errors.As(result.err, &apiErr) {
-					switch apiErr.code {
-					case 401, 404, 409:
-						return result.err
-					}
-					if apiErr.retryAfter > 0 {
-						delay = time.Duration(apiErr.retryAfter) * time.Second
-					}
-				}
-				b.log.Warn("telegram polling failed", "error", result.err.Error())
-				retryAfter = time.Now().Add(delay)
-				continue
-			}
-			queue.add(result.updates)
-			if len(queue.pending) > 0 {
-				// Telegram can immediately return the unfinished updates again.
-				nextPoll = time.Now().Add(pollInterval)
+			if err := queue.handlePollResult(b, result); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
+
+// Returning nil disables the timer case when polling can start immediately.
+func (q *pollQueue) pollDelay(timer *time.Timer) <-chan time.Time {
+	delay := max(time.Until(q.nextPoll), time.Until(q.retryAfter))
+	if delay <= 0 {
+		return nil
+	}
+	timer.Reset(delay)
+	return timer.C
+}
+
+func (q *pollQueue) startPoll(ctx context.Context, b *Bot, results chan<- pollResult) {
+	offset := q.offset
+	q.workers.Add(1)
+	go func() {
+		defer q.workers.Done()
+		results <- b.poll(ctx, offset)
+	}()
+}
+
+func (q *pollQueue) handlePollResult(b *Bot, result pollResult) error {
+	b.pollingReady.Store(result.err == nil)
+	if result.err != nil {
+		return q.handlePollError(b, result.err)
+	}
+	q.add(result.updates)
+	if len(q.pending) > 0 {
+		// Telegram can immediately return the unfinished updates again.
+		q.nextPoll = time.Now().Add(pollInterval)
+	}
+	return nil
+}
+
+func (q *pollQueue) handlePollError(b *Bot, err error) error {
+	delay := 2 * time.Second
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		switch apiErr.code {
+		case 401, 404, 409:
+			return err
+		}
+		if apiErr.retryAfter > 0 {
+			delay = time.Duration(apiErr.retryAfter) * time.Second
+		}
+	}
+	b.log.Warn("telegram polling failed", "error", err.Error())
+	q.retryAfter = time.Now().Add(delay)
 	return nil
 }
 
@@ -142,7 +163,10 @@ func (q *pollQueue) add(updates []update) {
 	}
 }
 
-func (q *pollQueue) advanceOffset() bool {
+func (q *pollQueue) advanceOffset() {
+	for len(q.completed) > 0 {
+		q.finish(<-q.completed)
+	}
 	// Telegram confirms every update below the requested offset.
 	previous := q.offset
 	for len(q.pending) > 0 && q.pending[0].done {
@@ -152,7 +176,9 @@ func (q *pollQueue) advanceOffset() bool {
 		q.pending[0] = nil
 		q.pending = q.pending[1:]
 	}
-	return previous != q.offset
+	if previous != q.offset {
+		q.nextPoll = time.Time{}
+	}
 }
 
 func (q *pollQueue) finish(completed *queuedUpdate) {

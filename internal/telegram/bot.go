@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"smart_transcription/internal/app"
@@ -14,7 +15,7 @@ import (
 )
 
 type handler interface {
-	Text(context.Context, int64, string) (string, error)
+	Text(ctx context.Context, userID, messageID int64, text string) (string, error)
 	Upload(context.Context, int64, int64, app.File) (string, error)
 }
 
@@ -23,6 +24,12 @@ type Bot struct {
 	handler        handler
 	log            *slog.Logger
 	requestTimeout time.Duration
+	pollingReady   atomic.Bool
+}
+
+// PollingReady reports whether polling has succeeded since startup or the last polling error.
+func (b *Bot) PollingReady() bool {
+	return b.pollingReady.Load()
 }
 
 type update struct {
@@ -79,34 +86,62 @@ func (b *Bot) handle(ctx context.Context, m *message) {
 		commands.LogHidden(b.log, err)
 	}
 	command, _ := commands.Parse(m.Text)
-	asDocument := err == nil && command == "export"
-	for ctx.Err() == nil {
-		replyCtx, cancel := context.WithTimeout(ctx, b.requestTimeout)
-		err := b.api.reply(replyCtx, m.Chat.ID, response, asDocument)
-		cancel()
+	b.sendReply(ctx, m.Chat.ID, response, err == nil && command == "export")
+}
+
+func (b *Bot) sendReply(ctx context.Context, chatID int64, response string, asDocument bool) {
+	const maxAttempts = 3
+	sendCtx, cancel := context.WithTimeout(ctx, b.requestTimeout)
+	defer cancel()
+	deadline, _ := sendCtx.Deadline()
+	for attempt := 0; attempt < maxAttempts && sendCtx.Err() == nil; attempt++ {
+		err := b.api.reply(sendCtx, chatID, response, asDocument)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
-		var apiErr *apiError
-		if !errors.As(err, &apiErr) || apiErr.code != http.StatusTooManyRequests {
+		delay, retry := replyRetryDelay(err, attempt, time.Until(deadline))
+		if !retry || attempt+1 == maxAttempts {
 			b.log.Warn("telegram reply failed", "error", err.Error())
 			return
 		}
-		delay := time.Duration(max(1, apiErr.retryAfter)) * time.Second
-		b.log.Warn("telegram reply rate limited", "retry_in", delay.String())
+		b.log.Warn("telegram reply delayed", "error", err.Error(), "retry_in", delay.String())
 		timer := time.NewTimer(delay)
 		select {
-		case <-ctx.Done():
+		case <-sendCtx.Done():
 			timer.Stop()
+			if ctx.Err() == nil {
+				b.log.Warn("telegram reply failed", "error", sendCtx.Err().Error())
+			}
 			return
 		case <-timer.C:
 		}
 	}
 }
 
+func replyRetryDelay(err error, attempt int, remaining time.Duration) (time.Duration, bool) {
+	delay := (200 * time.Millisecond) << attempt
+	var apiErr *apiError
+	if errors.As(err, &apiErr) {
+		switch apiErr.code {
+		case http.StatusTooManyRequests:
+			seconds := max(1, apiErr.retryAfter)
+			if int64(seconds) > int64(remaining/time.Second) {
+				return 0, false
+			}
+			delay = time.Duration(seconds) * time.Second
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		default:
+			return 0, false
+		}
+	} else if !errors.Is(err, errTelegramTransport) {
+		return 0, false
+	}
+	return delay, delay < remaining
+}
+
 func (b *Bot) dispatch(ctx context.Context, m *message) (string, error) {
 	if m.Text != "" {
-		return b.handler.Text(ctx, m.From.ID, m.Text)
+		return b.handler.Text(ctx, m.From.ID, m.ID, m.Text)
 	}
 	file, name, mediaType := selectFile(m)
 	if file == nil {

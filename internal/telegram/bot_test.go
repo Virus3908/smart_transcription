@@ -28,7 +28,7 @@ type fakeHandler struct {
 
 type textHandler func(context.Context, int64, string) (string, error)
 
-func (h textHandler) Text(ctx context.Context, user int64, text string) (string, error) {
+func (h textHandler) Text(ctx context.Context, user, _ int64, text string) (string, error) {
 	return h(ctx, user, text)
 }
 
@@ -38,6 +38,38 @@ func (h textHandler) Upload(context.Context, int64, int64, app.File) (string, er
 
 func telegramResponse(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func TestPollingReadinessFollowsResults(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	bot := New("1:fixture", nil, slog.New(slog.NewTextHandler(io.Discard, nil)), time.Second)
+	responses := []struct {
+		ready  bool
+		status int
+		body   string
+	}{
+		{false, http.StatusOK, `{"ok":true,"result":[]}`},
+		{true, http.StatusTooManyRequests, `{"ok":false,"error_code":429,"parameters":{"retry_after":1}}`},
+		{false, http.StatusOK, `{"ok":true,"result":[]}`},
+		{true, http.StatusConflict, `{"ok":false,"error_code":409}`},
+	}
+	next := 0
+	bot.api.http.Transport = transportFunc(func(*http.Request) (*http.Response, error) {
+		response := responses[next]
+		if bot.PollingReady() != response.ready {
+			t.Errorf("before poll %d, readiness = %t, want %t", next+1, bot.PollingReady(), response.ready)
+		}
+		next++
+		return telegramResponse(response.status, response.body), nil
+	})
+	var err *apiError
+	if runErr := bot.Run(ctx); !errors.As(runErr, &err) || err.code != http.StatusConflict {
+		t.Fatalf("Run returned %v, want the polling conflict", runErr)
+	}
+	if bot.PollingReady() {
+		t.Fatal("bot remained ready after polling stopped")
+	}
 }
 
 func TestRateLimitedReplyRetriesBeforeConfirmation(t *testing.T) {
@@ -55,7 +87,7 @@ func TestRateLimitedReplyRetriesBeforeConfirmation(t *testing.T) {
 			bot := New("1:fixture", textHandler(func(context.Context, int64, string) (string, error) {
 				commands++
 				return response.text, nil
-			}), slog.New(slog.NewTextHandler(io.Discard, nil)), 250*time.Millisecond)
+			}), slog.New(slog.NewTextHandler(io.Discard, nil)), 4*time.Second)
 			bot.api.http.Transport = transportFunc(func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
 				case "/bot1:fixture/getUpdates":
@@ -92,6 +124,69 @@ func TestRateLimitedReplyRetriesBeforeConfirmation(t *testing.T) {
 			})
 			if err := bot.Run(ctx); err != nil || ctx.Err() != context.Canceled || commands != 1 || attempts != 2 || !delivered.Load() {
 				t.Fatalf("run=%v context=%v commands=%d attempts=%d delivered=%t", err, ctx.Err(), commands, attempts, delivered.Load())
+			}
+		})
+	}
+}
+
+func TestReplyRetryLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		statuses   []int
+		retryAfter int
+		timeout    time.Duration
+	}{
+		{"network and server recovery", []int{0, http.StatusInternalServerError, http.StatusOK}, 0, 3 * time.Second},
+		{"server retry limit", []int{http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout}, 0, 3 * time.Second},
+		{"rate limit retry limit", []int{http.StatusTooManyRequests, http.StatusTooManyRequests, http.StatusTooManyRequests}, 1, 4 * time.Second},
+		{"rate limit beyond deadline", []int{http.StatusTooManyRequests}, 3600, time.Second},
+		{"permanent error", []int{http.StatusBadRequest}, 0, time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			commands, attempts := 0, 0
+			bot := New("1:fixture", textHandler(func(context.Context, int64, string) (string, error) {
+				commands++
+				return "Готовый ответ", nil
+			}), slog.New(slog.NewTextHandler(io.Discard, nil)), tc.timeout)
+			var deadline time.Time
+			bot.api.http.Transport = transportFunc(func(req *http.Request) (*http.Response, error) {
+				if attempts >= len(tc.statuses) {
+					t.Fatal("unexpected reply retry")
+				}
+				var msg struct{ Text string }
+				if err := json.NewDecoder(req.Body).Decode(&msg); err != nil || msg.Text != "Готовый ответ" {
+					t.Fatalf("reply = %q, err = %v", msg.Text, err)
+				}
+				if current, ok := req.Context().Deadline(); !ok || attempts > 0 && !current.Equal(deadline) {
+					t.Fatal("reply attempts must share one deadline")
+				} else {
+					deadline = current
+				}
+				status := tc.statuses[attempts]
+				attempts++
+				switch status {
+				case 0:
+					return nil, io.ErrUnexpectedEOF
+				case http.StatusOK:
+					return telegramResponse(status, `{"ok":true,"result":{}}`), nil
+				default:
+					body, err := json.Marshal(map[string]any{
+						"ok": false, "error_code": status, "parameters": map[string]int{"retry_after": tc.retryAfter},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					return telegramResponse(status, string(body)), nil
+				}
+			})
+			var m message
+			if err := json.Unmarshal([]byte(`{"message_id":8,"from":{"id":123},"chat":{"id":123,"type":"private"},"text":"/chat вопрос"}`), &m); err != nil {
+				t.Fatal(err)
+			}
+			bot.handle(context.Background(), &m)
+			if commands != 1 || attempts != len(tc.statuses) {
+				t.Fatalf("got %d command executions and %d attempts, want 1 and %d", commands, attempts, len(tc.statuses))
 			}
 		})
 	}
@@ -378,10 +473,10 @@ func TestPollingHandlesLaterChatWhileUploadRemainsUnconfirmed(t *testing.T) {
 	}
 }
 
-func (h *fakeHandler) Text(_ context.Context, user int64, text string) (string, error) {
+func (h *fakeHandler) Text(_ context.Context, user, message int64, text string) (string, error) {
 	h.texts++
-	if user != 123 || text != "/start" {
-		h.t.Fatalf("unexpected text: %d %q", user, text)
+	if user != 123 || message != 8 || text != "/start" {
+		h.t.Fatalf("unexpected text: %d %d %q", user, message, text)
 	}
 	return "Готово", nil
 }
